@@ -247,6 +247,7 @@ OBJS= \
     obj/ExploreInput.o \
     obj/ExploreOutput.o \
     obj/ExploreTx.o \
+    obj/ExploreMovement.o \
     obj/InOutInfo.o \
     obj/AddrTxInfo.o \
     obj/AddrInOutInfo.o \

@@ -16,13 +16,36 @@ typedef std::map<int64_t, unsigned int,
 
 //////////////////////////////////////////////////////////////////////////////
 //
-// address transaction flag
+// explore index version
 //
-// Is Input
+// The explore records are derived entirely from the chain, so when their
+// layout or the rules that produce them change, the old records are erased
+// and rebuilt on the next start (as if -reindexexplore were given). An index
+// with no version record predates versioning and counts as version 1.
+//
+// v2: coinstakes and qPoS claims that pay their owner's coins back are
+//     recorded as a stake reward rather than as money flow (ADDR_TX_REWARD),
+//     and the movement index was added
+//     (MOVEMENT_QTY / MOVEMENT_SEQ).
+static const int EXPLORE_DB_VERSION = 2;
+
+
+//////////////////////////////////////////////////////////////////////////////
+//
+// address transaction flags
+//
+// An in-out (ADDR_TX_INOUT, and each entry of an ADDR_LIST_VIO) packs the
+// record ID together with the kind of record it refers to.
+//
+// Is Input (ADDR_TX_INPUT)
 const int FLAG_ADDR_TX = 1 << 30;
-// FLAG_ADDR_TX is used on vin/vout n, which should
-//    never even be close to (1<<30)-1 elements
-const int MASK_ADDR_TX = ~FLAG_ADDR_TX;
+// Is Stake Reward (ADDR_TX_REWARD)
+const int FLAG_ADDR_REWARD = 1 << 29;
+// Neither flag: Is Output (ADDR_TX_OUTPUT)
+//
+// The flags are used on per-address record IDs, which should
+//    never even be close to (1<<29)-1 elements
+const int MASK_ADDR_TX = ~(FLAG_ADDR_TX | FLAG_ADDR_REWARD);
 
 
 //////////////////////////////////////////////////////////////////////////////
@@ -52,6 +75,9 @@ const exploreKey_t ADDR_QTY_UNSPENT(EXPLORE_KEY, ADDR_QTY_UNSPENT_LABEL);
 const std::string ADDR_QTY_VIO_LABEL = "AQV";
 const exploreKey_t ADDR_QTY_VIO(EXPLORE_KEY, ADDR_QTY_VIO_LABEL);
 
+const std::string ADDR_QTY_REWARD_LABEL = "AQR";
+const exploreKey_t ADDR_QTY_REWARD(EXPLORE_KEY, ADDR_QTY_REWARD_LABEL);
+
 // Addr Tx
 const std::string ADDR_TX_INPUT_LABEL = "ATI";
 const exploreKey_t ADDR_TX_INPUT(EXPLORE_KEY, ADDR_TX_INPUT_LABEL);
@@ -61,6 +87,24 @@ const exploreKey_t ADDR_TX_OUTPUT(EXPLORE_KEY, ADDR_TX_OUTPUT_LABEL);
 
 const std::string ADDR_TX_INOUT_LABEL = "ATIO";
 const exploreKey_t ADDR_TX_INOUT(EXPLORE_KEY, ADDR_TX_INOUT_LABEL);
+
+// A stake reward: what a coinstake (proof of stake) or a qPoS registry claim
+// actually paid its owner.
+//
+// Both spend the owner's coins and pay them straight back with the reward
+// added (a claim, less its fee). Recorded as inputs and outputs, that is a
+// large debit and a slightly larger credit, which reads as money flowing out
+// and back in. When every input and every output belongs to one address only
+// the net gain is income, so that is all the history (in-outs, VIOs) and the
+// received total show (see ExploreGetStakeReward() in explore.cpp). The
+// transaction's real inputs and outputs are still
+// recorded as ADDR_TX_INPUT / ADDR_TX_OUTPUT, because they are UTXOs that
+// later transactions spend.
+//
+// Stored as an ExploreOutput: txid, vout of the first output paying back,
+// amount = the reward, balance = the address balance after the transaction.
+const std::string ADDR_TX_REWARD_LABEL = "ATR";
+const exploreKey_t ADDR_TX_REWARD(EXPLORE_KEY, ADDR_TX_REWARD_LABEL);
 
 // Addr Lookup
 const std::string ADDR_LOOKUP_OUTPUT_LABEL = "ALO";
@@ -86,6 +130,30 @@ const exploreKey_t ADDR_VALUEOUT(EXPLORE_KEY, ADDR_VALUEOUT_LABEL);
 // Addr Set
 const std::string ADDR_SET_BAL_LABEL = "ASB";
 const exploreKey_t ADDR_SET_BAL(EXPLORE_KEY, ADDR_SET_BAL_LABEL);
+
+// Movement index: chain-wide, value-filtered, self-sends excluded.
+//
+// A transaction is recorded when, summing by recipient, some address that
+// none of its inputs came from receives at least MOVEMENT_FLOOR. A stake
+// paying its principal back to the staker is therefore never a movement.
+//
+// The floor decides what gets recorded, so changing it requires a rebuild
+// (bump EXPLORE_DB_VERSION). Callers may filter harder at query time, because
+// each record carries the value that qualified it.
+//
+// The floor must sit above the block reward, or the newest pages fill up with
+// freshly minted coin rather than transfers.
+static const int64_t MOVEMENT_FLOOR = 1000;  // whole XST
+
+const std::string MOVEMENT_QTY_LABEL = "MQ";
+const exploreKey_t MOVEMENT_QTY(EXPLORE_KEY, MOVEMENT_QTY_LABEL);
+
+const std::string MOVEMENT_SEQ_LABEL = "MS";
+const exploreKey_t MOVEMENT_SEQ(EXPLORE_KEY, MOVEMENT_SEQ_LABEL);
+
+// Explore index version (see EXPLORE_DB_VERSION)
+const std::string EXPLORE_VERSION_LABEL = "EV";
+const exploreKey_t EXPLORE_VERSION(EXPLORE_KEY, EXPLORE_VERSION_LABEL);
 
 // Tx Info
 const std::string EXPLORE_TX_LABEL = "ETX";

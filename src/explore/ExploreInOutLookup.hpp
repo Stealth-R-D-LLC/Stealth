@@ -22,6 +22,9 @@ public:
 
     ExploreInOutLookup(int nIDIn, bool fIsInputIn);
 
+    // a stake reward (see ADDR_TX_REWARD)
+    static ExploreInOutLookup Reward(int nIDIn);
+
     int GetID() const;
 
     int Get() const;
@@ -29,6 +32,8 @@ public:
     bool IsInput() const;
 
     bool IsOutput() const;
+
+    bool IsReward() const;
 
     IMPLEMENT_SERIALIZE
     (

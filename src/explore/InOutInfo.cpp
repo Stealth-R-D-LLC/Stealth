@@ -31,6 +31,10 @@ void InOutInfo::Set(const int fType)
     {
         type = InOutInfo::input_type;
     }
+    else if (fType & FLAG_ADDR_REWARD)
+    {
+        type = InOutInfo::reward_type;
+    }
     else
     {
         type = InOutInfo::output_type;
@@ -63,6 +67,16 @@ void InOutInfo::Set(const int heightIn,
     vtx = vtxIn;
     type = InOutInfo::output_type;
     inout.output = outputIn;
+}
+
+void InOutInfo::SetReward(const int heightIn,
+                          const int vtxIn,
+                          const ExploreOutput& rewardIn)
+{
+    height = heightIn;
+    vtx = vtxIn;
+    type = InOutInfo::reward_type;
+    inout.output = rewardIn;
 }
 
 InOutInfo::InOutInfo(const int heightIn,
@@ -131,6 +145,11 @@ bool InOutInfo::IsInput() const
 bool InOutInfo::IsOutput() const
 {
     return (type == InOutInfo::output_type);
+}
+
+bool InOutInfo::IsReward() const
+{
+    return (type == InOutInfo::reward_type);
 }
 
 const uint256* InOutInfo::GetTxID() const
@@ -222,6 +241,12 @@ void InOutInfo::AsUniqueJSON(Object& objRet) const
         objRet.push_back(Pair("prev_txid", other_txid));
         objRet.push_back(Pair("prev_vout", other_n));
     }
+    else if (IsReward())
+    {
+        // not a UTXO: the amount is the reward the stake earned, and vout is
+        // the first output that carried it back to the staker
+        objRet.push_back(Pair("stake_reward", true));
+    }
     else if (inout.output.IsSpent())
     {
         objRet.push_back(Pair("isspent", "true"));
@@ -312,6 +337,11 @@ void InOutInfo::AsJSON(const int nBestHeight,
         objInOut.push_back(Pair("prev_txid", other_txid));
         objInOut.push_back(Pair("prev_vout", other_n));
     }
+    else if (IsReward())
+    {
+        // not a UTXO (see AsUniqueJSON)
+        objInOut.push_back(Pair("stake_reward", true));
+    }
     else if (inout.output.IsSpent())
     {
         objInOut.push_back(Pair("isspent", "true"));
@@ -345,6 +375,14 @@ void InOutInfo::AsJSON(const int nBestHeight, Object& objRet) const
     if (IsInput())
     {
         inout.input.AsJSON(objRet);
+    }
+    else if (IsReward())
+    {
+        objRet.push_back(Pair("txid", inout.output.txid.GetHex()));
+        objRet.push_back(Pair("vout", (boost::int64_t)inout.output.vout));
+        objRet.push_back(Pair("amount", ValueFromAmount(inout.output.amount)));
+        objRet.push_back(Pair("balance", ValueFromAmount(inout.output.balance)));
+        objRet.push_back(Pair("stake_reward", true));
     }
     else
     {

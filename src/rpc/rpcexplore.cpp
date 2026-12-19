@@ -11,6 +11,7 @@
 #include "AddrTxInfo.hpp"
 #include "ExploreInOutList.hpp"
 #include "ExploreInOutLookup.hpp"
+#include "ExploreMovement.hpp"
 #include "ExploreTx.hpp"
 #include "HDTxInfo.hpp"
 
@@ -193,6 +194,76 @@ void GetAddrOutputs(CTxDB& txdb,
     }
 }
 
+// A stake reward (see ADDR_TX_REWARD) stands in for a coinstake or qPoS
+// claim in an address's history, so it is listed where the transaction's
+// inputs and outputs otherwise would be.
+void GetRewardInfo(CTxDB& txdb,
+                   const string& strAddress,
+                   const int id,
+                   vector<AddrTxInfo>& vRet)
+{
+    ExploreOutput reward;
+    if (!txdb.ReadAddrTx(ADDR_TX_REWARD, strAddress, id, reward))
+    {
+        throw runtime_error("TSNH: Problem reading stake reward.");
+    }
+    if (vRet.empty() || (*vRet.back().GetTxID() != reward.txid))
+    {
+        ExploreTx extx;
+        if (!txdb.ReadExploreTx(reward.txid, extx))
+        {
+            throw runtime_error("TSNH: Problem reading transaction.");
+        }
+        InOutInfo inout;
+        inout.SetReward(extx.height, extx.vtx, reward);
+        AddrTxInfo addrtx;
+        addrtx.address = strAddress;
+        addrtx.extx = extx;
+        addrtx.inouts.insert(inout);
+        vRet.push_back(addrtx);
+    }
+    else
+    {
+        AddrTxInfo& addrtx = vRet.back();
+        InOutInfo inout;
+        inout.SetReward(addrtx.extx.height, addrtx.extx.vtx, reward);
+        addrtx.inouts.insert(inout);
+    }
+}
+
+// Reads the record an in-out entry (nData, as stored in a VIO list) refers
+// to into inoutinfo, which must already carry the entry's type.
+void ReadInOutRecord(CTxDB& txdb,
+                     const string& strAddress,
+                     const int nData,
+                     InOutInfo& inoutinfo)
+{
+    if (inoutinfo.IsInput())
+    {
+        if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddress, GetInOutID(nData),
+                             inoutinfo.inout.input))
+        {
+            throw runtime_error("TSNH: Problem reading input.");
+        }
+    }
+    else if (inoutinfo.IsReward())
+    {
+        if (!txdb.ReadAddrTx(ADDR_TX_REWARD, strAddress, GetInOutID(nData),
+                             inoutinfo.inout.output))
+        {
+            throw runtime_error("TSNH: Problem reading stake reward.");
+        }
+    }
+    else
+    {
+        if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddress, GetInOutID(nData),
+                             inoutinfo.inout.output))
+        {
+            throw runtime_error("TSNH: Problem reading output.");
+        }
+    }
+}
+
 void GetInOut(CTxDB& txdb,
               const string& strAddress,
               const int id,
@@ -206,6 +277,10 @@ void GetInOut(CTxDB& txdb,
     if (inout.IsInput())
     {
         GetInputInfo(txdb, strAddress, inout.GetID(), vAddrTxRet);
+    }
+    else if (inout.IsReward())
+    {
+        GetRewardInfo(txdb, strAddress, inout.GetID(), vAddrTxRet);
     }
     else
     {
@@ -333,22 +408,7 @@ void GetAddrTx(CTxDB& txdb,
     BOOST_FOREACH(const int& j, vIO.vinouts)
     {
         InOutInfo inoutinfo(j);
-        if (inoutinfo.IsInput())
-        {
-            if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddress, GetInOutID(j),
-                                 inoutinfo.inout.input))
-            {
-                throw runtime_error("TSNH: Problem reading input.");
-            }
-        }
-        else
-        {
-            if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddress, GetInOutID(j),
-                                 inoutinfo.inout.output))
-            {
-                throw runtime_error("TSNH: Problem reading input.");
-            }
-        }
+        ReadInOutRecord(txdb, strAddress, j, inoutinfo);
         const uint256* ptxid = inoutinfo.GetTxID();
         if (addrtxRet.extx.IsNull())
         {
@@ -1169,24 +1229,8 @@ Value gethdaccountpg(const Array &params, bool fHelp)
             {
                 AddrInOutInfo addrinout(n);
                 addrinout.address = jt->address;
-                if (addrinout.IsInput())
-                {
-                    if (!txdb.ReadAddrTx(ADDR_TX_INPUT,
-                                         addrinout.address, GetInOutID(n),
-                                         addrinout.inoutinfo.inout.input))
-                    {
-                        throw runtime_error("TSNH: Problem reading input.");
-                    }
-                }
-                else
-                {
-                    if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT,
-                                         addrinout.address, GetInOutID(n),
-                                         addrinout.inoutinfo.inout.output))
-                    {
-                        throw runtime_error("TSNH: Problem reading output.");
-                    }
-                }
+                ReadInOutRecord(txdb, addrinout.address, n,
+                                addrinout.inoutinfo);
                 const uint256* ptxid = addrinout.GetTxID();
                 if (!ptxid)
                 {
@@ -1388,6 +1432,110 @@ boost::int64_t GetRichListSize(int64_t nMinBalance)
     }
     return static_cast<boost::int64_t>(nCount);
 }
+
+Value getmovementspg(const Array &params, bool fHelp)
+{
+    string strExploreHelp = CheckExploreAPI(fHelp);
+    if (fHelp || (params.size() < 2) || (params.size() > 4))
+    {
+        throw runtime_error(
+            strExploreHelp +
+            strprintf(
+            "getmovementspg <page> <perpage> [ordering] [mincoins]\n"
+            "Returns up to <perpage> movements.\n"
+            "A movement is a transaction paying at least %" PRId64 " XST\n"
+            "  (summed by recipient) to an address none of the inputs\n"
+            "  came from; a stake returning its own principal is not a\n"
+            "  movement.\n"
+            "    <page> is the page number\n"
+            "    <perpage> is the number of movements per page\n"
+            "    [ordering] by blockchain position (default=true -> forward)\n"
+            "    [mincoins] additional cutoff for this query, in XST\n"
+            "               (0 or absent = the index's own floor)",
+            MOVEMENT_FLOOR));
+    }
+
+    CTxDB txdb;
+
+    int nQty = 0;
+    txdb.ReadMovementQty(nQty);
+
+    // The index already applies MOVEMENT_FLOOR; this is an ADDITIONAL cutoff
+    // for this query only. Each record carries the value that qualified it,
+    // so filtering harder needs no rebuild -- but nothing below the floor was
+    // ever recorded, so asking for less than that cannot conjure it.
+    int64_t nMinCoins = 0;
+    if (params.size() > 3)
+    {
+        nMinCoins = params[3].get_int64();
+        if (nMinCoins < 0)
+        {
+            throw runtime_error("mincoins cannot be negative.");
+        }
+    }
+
+    // Collected in blockchain order, like every other paged call here:
+    // GetPagination() computes its range over a forward sequence and flips it
+    // when [ordering] is false. The index is small by construction, so
+    // filtering the whole of it per query is cheap, and it is what keeps the
+    // cutoff a query-time choice.
+    vector<ExploreMovement> vMatched;
+    for (int n = 1; n <= nQty; ++n)
+    {
+        ExploreMovement move;
+        if (!txdb.ReadMovement(n, move))
+        {
+            continue;
+        }
+        if (move.nValue < (nMinCoins * COIN))
+        {
+            continue;
+        }
+        vMatched.push_back(move);
+    }
+
+    int nTotal = (int)vMatched.size();
+
+    Object result;
+    result.push_back(Pair("total", (boost::int64_t)nTotal));
+    result.push_back(Pair("indexed", (boost::int64_t)nQty));
+    result.push_back(Pair("floor", (boost::int64_t)MOVEMENT_FLOOR));
+    result.push_back(Pair("mincoins", (boost::int64_t)nMinCoins));
+
+    if (nTotal == 0)
+    {
+        result.push_back(Pair("page", params[0].get_int()));
+        result.push_back(Pair("per_page", params[1].get_int()));
+        result.push_back(Pair("last_page", 1));
+        result.push_back(Pair("data", Array()));
+        return result;
+    }
+
+    // leading params = 0 (1st param is <page>)
+    static const unsigned int LEADING_PARAMS = 0;
+    pagination_t pg;
+    GetPagination(params, LEADING_PARAMS, nTotal, pg);
+
+    int nStop = min(pg.start + pg.max - 1, nTotal);
+    Array data;
+    for (int k = pg.start; k <= nStop; ++k)
+    {
+        Object obj;
+        vMatched[k - 1].AsJSON(obj);
+        data.push_back(obj);
+    }
+    if (!pg.forward)
+    {
+        reverse(data.begin(), data.end());
+    }
+
+    result.push_back(Pair("page", pg.page));
+    result.push_back(Pair("per_page", pg.per_page));
+    result.push_back(Pair("last_page", pg.last_page));
+    result.push_back(Pair("data", data));
+    return result;
+}
+
 
 Value getrichlistsize(const Array &params, bool fHelp)
 {

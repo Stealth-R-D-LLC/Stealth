@@ -32,6 +32,11 @@ ExploreInOutLookup::ExploreInOutLookup(int nIndexIn, bool fIsInputIn)
     }
 }
 
+ExploreInOutLookup ExploreInOutLookup::Reward(int nIDIn)
+{
+    return ExploreInOutLookup(nIDIn | FLAG_ADDR_REWARD);
+}
+
 int ExploreInOutLookup::GetID() const
 {
     return nData & MASK_ADDR_TX;
@@ -49,6 +54,11 @@ bool ExploreInOutLookup::IsInput() const
 
 bool ExploreInOutLookup::IsOutput() const
 {
-    return (nData & FLAG_ADDR_TX) == 0;
+    return (nData & (FLAG_ADDR_TX | FLAG_ADDR_REWARD)) == 0;
+}
+
+bool ExploreInOutLookup::IsReward() const
+{
+    return (nData & FLAG_ADDR_REWARD) == FLAG_ADDR_REWARD;
 }
 

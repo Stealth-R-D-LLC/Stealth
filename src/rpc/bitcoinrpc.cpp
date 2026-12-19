@@ -477,7 +477,8 @@ static const CRPCCommand vRPCCommands[] =
     { "gethdaddresses",           &gethdaddresses,            false,  false },
     { "getrichlistsize",          &getrichlistsize,           false,  false },
     { "getrichlist",              &getrichlist,               false,  false },
-    { "getrichlistpg",            &getrichlistpg,             false,  false }
+    { "getrichlistpg",            &getrichlistpg,             false,  false },
+    { "getmovementspg",           &getmovementspg,            false,  false }
 };
 
 CRPCTable::CRPCTable()
@@ -1834,6 +1835,14 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
                                 ConvertTo<boost::int64_t>(params[1]);
     if (strMethod == "getrichlistpg"            && n > 2)
                                 ConvertTo<bool>(params[2]);
+    if (strMethod == "getmovementspg"           && n > 0)
+                                ConvertTo<boost::int64_t>(params[0]);
+    if (strMethod == "getmovementspg"           && n > 1)
+                                ConvertTo<boost::int64_t>(params[1]);
+    if (strMethod == "getmovementspg"           && n > 2)
+                                ConvertTo<bool>(params[2]);
+    if (strMethod == "getmovementspg"           && n > 3)
+                                ConvertTo<boost::int64_t>(params[3]);
 
     return params;
 }

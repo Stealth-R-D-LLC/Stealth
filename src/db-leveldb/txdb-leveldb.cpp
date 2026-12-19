@@ -20,6 +20,7 @@
 #include "main.h"
 
 #include "explore.hpp"
+#include "ExploreMovement.hpp"
 
 
 using namespace std;
@@ -778,6 +779,52 @@ bool CTxDB::RemoveExploreTx(const uint256& txid)
 {
     pair<exploreKey_t, uint256> key = make_pair(EXPLORE_TX, txid);
     return RemoveRecord(key);
+}
+
+/*  Movement index
+ *  The counter is a single record; entries are keyed by sequence number.
+ */
+bool CTxDB::ReadMovementQty(int& qtyRet)
+{
+    qtyRet = 0;
+    // absent simply means nothing has been indexed yet
+    return ReadRecord(MOVEMENT_QTY, qtyRet);
+}
+bool CTxDB::WriteMovementQty(const int& qty)
+{
+    return Write(MOVEMENT_QTY, qty);
+}
+bool CTxDB::ReadMovement(const int& n, ExploreMovement& moveRet)
+{
+    moveRet.SetNull();
+    pair<exploreKey_t, int> key = make_pair(MOVEMENT_SEQ, n);
+    return Read(key, moveRet);
+}
+bool CTxDB::WriteMovement(const int& n, const ExploreMovement& move)
+{
+    pair<exploreKey_t, int> key = make_pair(MOVEMENT_SEQ, n);
+    return Write(key, move);
+}
+bool CTxDB::RemoveMovement(const int& n)
+{
+    pair<exploreKey_t, int> key = make_pair(MOVEMENT_SEQ, n);
+    return RemoveRecord(key);
+}
+
+/*  Explore index version
+ */
+bool CTxDB::ReadExploreVersion(int& nVersionRet)
+{
+    nVersionRet = 1;
+    return ReadRecord(EXPLORE_VERSION, nVersionRet);
+}
+bool CTxDB::WriteExploreVersion(int nVersion)
+{
+    return Write(EXPLORE_VERSION, nVersion);
+}
+bool CTxDB::HasExploreSentinel()
+{
+    return IsViable(EXPLORE_SENTINEL);
 }
 
 
