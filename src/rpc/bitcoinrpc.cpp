@@ -29,6 +29,7 @@
 #include <boost/filesystem/fstream.hpp>
 #include <boost/shared_ptr.hpp>
 #include <list>
+#include <memory>
 
 #define printf OutputDebugStringF
 
@@ -839,6 +840,10 @@ public:
     virtual std::iostream& stream() = 0;
     virtual std::string peer_address_to_string() const = 0;
     virtual void close() = 0;
+    // Unblock a handler thread parked in ReadHTTP() on this connection.
+    // Distinct from close(): this touches only the socket, never the
+    // iostreams object the owning thread is sitting in.
+    virtual void shutdown_socket() = 0;
 };
 
 template <typename Protocol>
@@ -874,6 +879,12 @@ public:
         _stream.close();
     }
 
+    virtual void shutdown_socket()
+    {
+        boost::system::error_code ec;  // non-throwing: the peer may have gone
+        sslStream.lowest_layer().shutdown(asio::socket_base::shutdown_both, ec);
+    }
+
     typename Protocol::endpoint peer;
     asio::ssl::stream<typename Protocol::socket> sslStream;
 
@@ -881,6 +892,132 @@ private:
     SSLIOStreamDevice<Protocol> _d;
     iostreams::stream< SSLIOStreamDevice<Protocol> > _stream;
 };
+
+#if BOOST_ASIO_HAS_IO_SERVICE
+typedef asio::io_service RPCIoService;
+#else
+typedef asio::io_context RPCIoService;
+#endif
+
+// Live accepted RPC connections.
+//
+// Shutdown closes the acceptor, which stops new connections arriving but does
+// nothing for connections already accepted. Each of those is being served by a
+// thread sitting in a blocking ReadHTTP(), and that thread only tests fShutdown
+// when it comes back round its loop -- which it does when another request
+// arrives on the connection, or when the peer hangs up, and otherwise never.
+//
+// A client holding a keep-alive connection open therefore pins a handler
+// thread indefinitely. StopNode() waits, reports "ThreadsRPCServer still
+// running", and proceeds to destroy the process's globals with those threads
+// still live; the next request served on a surviving connection locks an
+// already-destroyed mutex and the daemon aborts inside Boost:
+//
+//     Assertion failed: (!posix::pthread_mutex_lock(&m)),
+//     function lock, file recursive_mutex.hpp, line 108
+//
+// So shutdown shuts the sockets down as well, which returns those reads
+// immediately and lets the handlers exit the normal way.
+//
+// Ownership: a handler owns its AcceptedConnection and deletes it. It must
+// therefore deregister BEFORE deleting, under cs_rpcConnections, so that
+// ShutdownRPCConnections() can never hold a pointer to a freed object.
+static CCriticalSection cs_rpcConnections;
+static std::set<AcceptedConnection*> setRPCConnections;
+
+// Connections currently executing a request. These are left alone at first:
+// they are not blocked waiting on a client, they are about to write a reply and
+// will then see fShutdown at the top of their loop and exit on their own.
+//
+// This matters for "stop" itself, which is served over one of these. The
+// comment on that command -- "Shutdown will take long enough that the response
+// should get back" -- was relying on shutdown being slow enough to lose the
+// race. It no longer is, so the rule has to be explicit.
+static std::set<AcceptedConnection*> setRPCBusy;
+
+// The listener's io_context, so shutdown can wake it. ThreadRPCServer2 parks in
+// io_service.run_one(), which blocks until an io event arrives; without this it
+// re-tests fShutdown only when some client happens to connect, and otherwise
+// never notices that the daemon is going down.
+static RPCIoService* pRPCIoService = NULL;
+
+static void RegisterRPCConnection(AcceptedConnection* conn)
+{
+    LOCK(cs_rpcConnections);
+    setRPCConnections.insert(conn);
+}
+
+static void UnregisterRPCConnection(AcceptedConnection* conn)
+{
+    LOCK(cs_rpcConnections);
+    setRPCConnections.erase(conn);
+    setRPCBusy.erase(conn);
+}
+
+static void SetRPCConnectionBusy(AcceptedConnection* conn, bool fBusy)
+{
+    LOCK(cs_rpcConnections);
+    if (fBusy)
+    {
+        setRPCBusy.insert(conn);
+    }
+    else
+    {
+        setRPCBusy.erase(conn);
+    }
+}
+
+// Half-close every idle connection so its handler's blocked read returns, and
+// with fBusy the connections mid-request as well. shutdown() rather than
+// close(): the descriptor stays valid, so there is no window in which it could
+// be reused underneath the handler, and the handler still performs its own
+// close() and delete on the way out.
+//
+// Busy connections are normally left to answer and exit by themselves. fBusy
+// is for the one that cannot: a handler whose client has stopped reading sits
+// in a blocked write indefinitely, and only failing that write releases it.
+static void ShutdownRPCConnections(bool fBusy = false)
+{
+    LOCK(cs_rpcConnections);
+    int nShut = 0;
+    std::set<AcceptedConnection*>::iterator it;
+    for (it = setRPCConnections.begin(); it != setRPCConnections.end(); ++it)
+    {
+        if (!fBusy && setRPCBusy.count(*it))
+        {
+            continue;          // mid-request: let it answer and exit itself
+        }
+        (*it)->shutdown_socket();
+        nShut++;
+    }
+    if (nShut > 0)
+    {
+        if (fBusy)
+        {
+            printf("Shut down %d RPC connection(s) still open, including %" PRIszu
+                   " mid-request\n", nShut, setRPCBusy.size());
+        }
+        else
+        {
+            printf("Shut down %d idle RPC connection(s), %" PRIszu " still serving\n",
+                   nShut, setRPCBusy.size());
+        }
+    }
+}
+
+// Called from StopNode() once fShutdown is set. Releases accepted connections
+// so their handlers' blocked reads return, then wakes the listener so it
+// closes the acceptor and leaves. Safe from any thread: io_context::stop() is
+// thread-safe and the registry is guarded.
+void StopRPCServer()
+{
+    ShutdownRPCConnections();
+    LOCK(cs_rpcConnections);
+    if (pRPCIoService != NULL)
+    {
+        pRPCIoService->stop();
+    }
+}
 
 void ThreadRPCServer(void* parg)
 {
@@ -1021,17 +1158,21 @@ void ThreadRPCServer2(void* parg)
 
     const bool fUseSSL = GetBoolArg("-rpcssl");
 
-#if BOOST_ASIO_HAS_IO_SERVICE
-    asio::io_service io_service;
-#else
-    asio::io_context io_service; // Note: keep same variable name for compatibility
-#endif
+    // Owned through pointers rather than as locals so that, if a handler is
+    // still running when this function has to return, both can be left alive
+    // for the rest of the process instead of being destroyed underneath it.
+    // See the end of this function.
+    std::unique_ptr<RPCIoService> pIoService(new RPCIoService());
+    RPCIoService& io_service = *pIoService;
 
 #if BOOST_VERSION >= 106600
-    ssl::context context(ssl::context::sslv23);
+    std::unique_ptr<ssl::context> pContext(
+                      new ssl::context(ssl::context::sslv23));
 #else
-    ssl::context context(io_service, ssl::context::sslv23);
+    std::unique_ptr<ssl::context> pContext(
+                      new ssl::context(io_service, ssl::context::sslv23));
 #endif
+    ssl::context& context = *pContext;
     if (fUseSSL)
     {
         context.set_options(ssl::context::no_sslv2);
@@ -1159,13 +1300,81 @@ void ThreadRPCServer2(void* parg)
         return;
     }
 
+    {
+        LOCK(cs_rpcConnections);
+        pRPCIoService = &io_service;
+    }
+
     vnThreadsRunning[THREAD_RPCLISTENER]--;
     while (!fShutdown)
     {
         io_service.run_one();
     }
     vnThreadsRunning[THREAD_RPCLISTENER]++;
-    StopRequests();
+
+    {
+        // io_service is about to go out of scope
+        LOCK(cs_rpcConnections);
+        pRPCIoService = NULL;
+    }
+
+    StopRequests();            // stop accepting new connections
+    ShutdownRPCConnections();  // belt and braces: StopNode() has already done this
+
+    // Do not return until every handler has finished with its connection.
+    //
+    // io_service is owned by this function, so it is destroyed the moment we
+    // return -- and ~AcceptedConnectionImpl deregisters its socket from the
+    // reactor that io_service owns. A connection outliving the io_service
+    // therefore dies in its own destructor:
+    //
+    //     ~AcceptedConnectionImpl<ip::tcp>
+    //       -> reactive_socket_service_base::destroy
+    //         -> kqueue_reactor::deregister_descriptor      SIGSEGV
+    //
+    // which takes the embedded Tor down with it ("Tor died: Caught signal
+    // 11"), since it shares the process. A Tor crash log is therefore not
+    // evidence that Tor is at fault.
+    //
+    // This was survivable by accident before the shutdown path woke this
+    // thread: the listener normally sat in run_one() until some client
+    // connected, so io_service outlived the handlers by luck. Waking it
+    // promptly is right, but it makes the ordering explicit rather than
+    // incidental, so the wait has to be explicit too.
+    //
+    // ThreadRPCServer3 deletes its connection BEFORE decrementing the counter,
+    // so reaching zero means every connection is gone. Shutting the idle
+    // sockets down above is what makes that happen quickly.
+    //
+    // A connection mid-request is given a moment to send its reply -- "stop"
+    // is answered over one -- and is then shut down too. Without that, a
+    // client that stops reading leaves its handler blocked in a write that
+    // never completes.
+    int64_t nWaitStart = GetTime();
+    bool fShutBusy = false;
+    while (vnThreadsRunning[THREAD_RPCHANDLER] > 0)
+    {
+        if (!fShutBusy && ((GetTime() - nWaitStart) >= 2))
+        {
+            ShutdownRPCConnections(true);
+            fShutBusy = true;
+        }
+        if ((GetTime() - nWaitStart) > 10)
+        {
+            // Wedged somewhere other than its socket. Returning must not
+            // destroy the io_context and ssl::context under it, because its
+            // connection's destructor still has to use them: that is the
+            // use-after-free the wait above exists to prevent. Leave both to
+            // the process instead. This is the only path that leaks them.
+            printf("ThreadRPCServer2(): %d RPC handler(s) still running; "
+                   "returning without destroying the io_service\n",
+                   vnThreadsRunning[THREAD_RPCHANDLER]);
+            (void)pContext.release();
+            (void)pIoService.release();
+            break;
+        }
+        MilliSleep(20);
+    }
 }
 
 class JSONRequest
@@ -1247,18 +1456,20 @@ static CCriticalSection cs_THREAD_RPCHANDLER;
 void ThreadRPCServer3(void* parg)
 {
     // Make this thread recognisable as the RPC handler
-    RenameThread("bitcoin-rpchand");
+    RenameThread("stealth-rpchand");
 
     {
         LOCK(cs_THREAD_RPCHANDLER);
         vnThreadsRunning[THREAD_RPCHANDLER]++;
     }
     AcceptedConnection *conn = (AcceptedConnection *) parg;
+    RegisterRPCConnection(conn);
 
     bool fRun = true;
     LOOP {
         if (fShutdown || !fRun)
         {
+            UnregisterRPCConnection(conn);
             conn->close();
             delete conn;
             {
@@ -1271,6 +1482,7 @@ void ThreadRPCServer3(void* parg)
         string strRequest;
 
         ReadHTTP(conn->stream(), mapHeaders, strRequest);
+        SetRPCConnectionBusy(conn, true);
 
         // Check authorization
         if (mapHeaders.count("authorization") == 0)
@@ -1330,8 +1542,10 @@ void ThreadRPCServer3(void* parg)
             ErrorReply(conn->stream(), JSONRPCError(RPC_PARSE_ERROR, e.what()), jreq.id);
             break;
         }
+        SetRPCConnectionBusy(conn, false);
     }
 
+    UnregisterRPCConnection(conn);
     delete conn;
     {
         LOCK(cs_THREAD_RPCHANDLER);

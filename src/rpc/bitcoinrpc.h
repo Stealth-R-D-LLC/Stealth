@@ -314,6 +314,10 @@ extern json_spirit::Value getblockhash9(const json_spirit::Array& params, bool f
 extern json_spirit::Value getblock(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getblockbynumber(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getbestblock(const json_spirit::Array& params, bool fHelp);
+
+// Release accepted RPC connections and wake the listener during shutdown.
+extern void StopRPCServer();
+
 extern json_spirit::Value getnewestblockbeforetime(const json_spirit::Array& params, bool fHelp);
 // explorer api
 extern json_spirit::Value gettxvolume(const json_spirit::Array& params, bool fHelp);
