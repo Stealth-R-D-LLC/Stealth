@@ -1178,6 +1178,32 @@ bool AppInit2()
 
     // ********************************************************* Step 9: import blocks
 
+    // An explore index built by older rules is rebuilt, as if -reindexexplore
+    // had been given (see EXPLORE_DB_VERSION). The current version is written
+    // only once a rebuild completes, so one that is interrupted is simply
+    // started again on the next launch.
+    if (fWithExploreAPI && !GetBoolArg("-reindexexplore", false))
+    {
+        CTxDB txdb;
+        int nExploreVersion = 1;
+        txdb.ReadExploreVersion(nExploreVersion);
+        if (nExploreVersion < EXPLORE_DB_VERSION)
+        {
+            if (!txdb.HasExploreSentinel() && (nBestHeight < 1))
+            {
+                // nothing indexed yet: it will be built by the current rules
+                txdb.WriteExploreVersion(EXPLORE_DB_VERSION);
+            }
+            else
+            {
+                printf("Explore API index is version %d, current is %d: "
+                       "rebuilding it.\n",
+                       nExploreVersion, EXPLORE_DB_VERSION);
+                SoftSetBoolArg("-reindexexplore", true);
+            }
+        }
+    }
+
     fReindexExplore = (GetBoolArg("-reindexexplore", false) && fWithExploreAPI);
     if (fReindexExplore)
     {
@@ -1186,6 +1212,8 @@ bool AppInit2()
         string strSentinel = DBKeyToString(EXPLORE_SENTINEL);
         CTxDB txdb;
         txdb.EraseStartsWith(strSentinel, EXPLORE_KEY, false);
+        // the in-memory rich list mirrors the records just erased
+        mapAddressBalances.clear();
     }
 
     if (mapArgs.count("-loadblock"))
@@ -1255,6 +1283,12 @@ bool AppInit2()
         if (!ExploreConnectBlock(txdb, &blockBest))
         {
             Shutdown(NULL);
+        }
+        // Only now is the index complete in the current format. Stamped
+        // last, so a rebuild cut short is redone on the next start.
+        if (!fRequestShutdown)
+        {
+            txdb.WriteExploreVersion(EXPLORE_DB_VERSION);
         }
         fReindexExplore = false;
     }

@@ -6,6 +6,7 @@
 #include "base58.h"
 #include "main.h"
 #include "explore.hpp"
+#include "ExploreMovement.hpp"
 
 using namespace std;
 
@@ -127,6 +128,570 @@ void UpdateMapAddressBalances(const MapBalanceCounts& mapAddressBalancesAdd,
     }
 }
 
+// The txid of the record an in-out refers to: an input, an output, or a
+// stake reward. Used to tell whether a VIO list belongs to the current tx.
+static bool ExploreReadInOutTxID(CTxDB& txdb,
+                                 const string& strAddr,
+                                 const ExploreInOutLookup& inout,
+                                 uint256& txidRet)
+{
+    if (inout.IsInput())
+    {
+        ExploreInput in;
+        if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddr, inout.GetID(), in))
+        {
+            return false;
+        }
+        txidRet = in.txid;
+    }
+    else
+    {
+        ExploreOutput out;
+        const exploreKey_t& t = inout.IsReward() ? ADDR_TX_REWARD :
+                                                   ADDR_TX_OUTPUT;
+        if (!txdb.ReadAddrTx(t, strAddr, inout.GetID(), out))
+        {
+            return false;
+        }
+        txidRet = out.txid;
+    }
+    return true;
+}
+
+
+// The address of a script, named the same way the connect and disconnect
+// functions name it, for the script types they track. False for anything
+// else (nonstandard, multisig, qPoS registry, null data, ...).
+static bool ExploreAddressOf(const CScript& script, string& strAddrRet)
+{
+    txnouttype typetxo;
+    vector<valtype> vSolutions;
+    if (!Solver(script, typetxo, vSolutions))
+    {
+        return false;
+    }
+    switch (typetxo)
+    {
+    case TX_PUBKEY:
+    case TX_PUBKEYHASH:
+    case TX_CLAIM:
+    case TX_SCRIPTHASH:
+        break;
+    default:
+        return false;
+    }
+    CTxDestination dest;
+    if (!ExtractDestination(script, dest))
+    {
+        return false;
+    }
+    strAddrRet = CBitcoinAddress(dest).ToString();
+    return true;
+}
+
+
+// Does tx carry a qPoS registry claim (a TX_CLAIM output)?
+static bool ExploreIsClaim(const CTransaction& tx)
+{
+    BOOST_FOREACH(const CTxOut& txout, tx.vout)
+    {
+        txnouttype typetxo;
+        vector<valtype> vSolutions;
+        if (Solver(txout.scriptPubKey, typetxo, vSolutions) &&
+            (typetxo == TX_CLAIM))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+// Is tx a stake payout that pays one address its own coins back?
+//
+// Two kinds of transaction pay a staker this way:
+//
+//   * a coinstake (proof of stake, before qPoS) spends the staker's coins
+//     and pays them back with the stake reward added -- the reward is part
+//     of the coinstake, not the coinbase;
+//   * a qPoS registry claim spends one of the claimant's coins and pays it
+//     back with the claimed staking rewards added, less the fee. The wallet
+//     always pays the claim to the claimant's own key.
+//
+// Recorded as ordinary inputs and outputs, either shows a large debit and a
+// slightly larger credit, which explorers read as money flowing out and back
+// in. When every input and every output belongs to the same address, none of
+// that is money flow except the net gain, so the caller records the UTXOs
+// and the balance as usual but replaces the history entries (in-outs, VIO,
+// value in, value out) with a single stake reward of the net amount. For a
+// claim that is the claimed amount less the fee: what the address gained.
+//
+// Anything else is recorded as it stands: a payout to some other address (or
+// to any output this index does not track) is a real transfer, and one whose
+// outputs come to less than its inputs earned nothing.
+//
+// The same answer must come out at disconnect as at connect, and it does:
+// it depends only on the transaction and the outputs it spends.
+//
+// strAddrRet: the staker (or claimant)
+// nVoutRet:   the first output paying the coins back
+// nRewardRet: outputs minus inputs (0 is possible: a pure wash)
+static bool ExploreGetStakeReward(const CTransaction& tx,
+                                  const MapPrevTx& mapInputs,
+                                  string& strAddrRet,
+                                  int& nVoutRet,
+                                  int64_t& nRewardRet)
+{
+    const bool fCoinStake = tx.IsCoinStake();
+    if (!fCoinStake && (tx.IsCoinBase() || !ExploreIsClaim(tx)))
+    {
+        return false;
+    }
+    string strStaker;
+    int64_t nValueIn = 0;
+    BOOST_FOREACH(const CTxIn& txIn, tx.vin)
+    {
+        const CTxOut txOut = GetOutputFor(txIn, mapInputs);
+        string strAddr;
+        if (!ExploreAddressOf(txOut.scriptPubKey, strAddr))
+        {
+            return false;
+        }
+        if (strStaker.empty())
+        {
+            strStaker = strAddr;
+        }
+        else if (strAddr != strStaker)
+        {
+            return false;
+        }
+        nValueIn += txOut.nValue;
+    }
+    int64_t nValueOut = 0;
+    int nVout = -1;
+    // vout[0] of a coinstake is its marker
+    for (unsigned int n = (fCoinStake ? 1 : 0); n < tx.vout.size(); ++n)
+    {
+        string strAddr;
+        if (!ExploreAddressOf(tx.vout[n].scriptPubKey, strAddr) ||
+            (strAddr != strStaker))
+        {
+            return false;
+        }
+        if (nVout < 0)
+        {
+            nVout = (int)n;
+        }
+        nValueOut += tx.vout[n].nValue;
+    }
+    if (strStaker.empty() || (nVout < 0) || (nValueOut < nValueIn))
+    {
+        return false;
+    }
+    strAddrRet = strStaker;
+    nVoutRet = nVout;
+    nRewardRet = nValueOut - nValueIn;
+    return true;
+}
+
+
+// Does this transaction belong in the movement index?
+//
+// Summing by recipient, does some address that none of the inputs came from
+// receive at least MOVEMENT_FLOOR?
+//
+// Excluding the senders is what makes the index worth having. On a
+// proof-of-stake chain most large outputs are a stake handing its principal
+// back to the address that staked it; they are not movement, and dropping
+// them keeps the index small enough to make a useful floor affordable.
+//
+// Summing by recipient, not by output, because ExploreGetDestinations() emits
+// one entry per vout and a transaction may pay the same address in several of
+// them. What moved to a party is the total they received. Only what reaches
+// an address the inputs did not come from counts: a large self-return beside
+// a small payment elsewhere is a small movement, not a large one. Nothing
+// looks at output sizes to guess which output is change.
+//
+// Returns the largest amount received by any one such address in nValueRet.
+static bool IsMovement(const VecDest& vFrom, const VecDest& vTo,
+                       int64_t& nValueRet)
+{
+    // every address the inputs came from
+    set<string> setFrom;
+    BOOST_FOREACH(const ExploreDestination& dest, vFrom)
+    {
+        BOOST_FOREACH(const string& strAddr, dest.addresses)
+        {
+            setFrom.insert(strAddr);
+        }
+    }
+
+    map<string, int64_t> mapTo;
+    BOOST_FOREACH(const ExploreDestination& dest, vTo)
+    {
+        BOOST_FOREACH(const string& strAddr, dest.addresses)
+        {
+            if (setFrom.count(strAddr) != 0)
+            {
+                continue;   // back to a sender: not movement
+            }
+            mapTo[strAddr] += dest.amount;
+        }
+    }
+
+    int64_t nBest = 0;
+    map<string, int64_t>::const_iterator it;
+    for (it = mapTo.begin(); it != mapTo.end(); ++it)
+    {
+        if ((it->second >= (MOVEMENT_FLOOR * COIN)) && (it->second > nBest))
+        {
+            nBest = it->second;
+        }
+    }
+
+    nValueRet = nBest;
+    return (nBest > 0);
+}
+
+
+// Records a stake payout's reward (see ExploreGetStakeReward) as the address's
+// history entry for the coinstake or claim: a reward record, an in-out to it,
+// a VIO for the tx, and the reward added to the value in. The balance needs
+// no change here: the payout's real inputs and outputs already moved it.
+//
+// Called after the payout's inputs and outputs are connected, so it is
+// the last in-out for the address, and the first thing undone on disconnect.
+static bool ExploreConnectReward(CTxDB& txdb,
+                                 const int nHeight,
+                                 const int nVtx,
+                                 const uint256& txid,
+                                 const string& strAddr,
+                                 const int nVout,
+                                 const int64_t nReward)
+{
+   /***************************************************************
+    * 1. add the reward record
+    ***************************************************************/
+    int64_t nBalance;
+    if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalance))
+    {
+        return _Err("ExploreConnectReward() : can't read addr balance",
+                    strAddr, -1, txid, nVout);
+    }
+    int nQtyRewards;
+    if (!txdb.ReadAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
+    {
+        return _Err("ExploreConnectReward() : can't read qty rewards",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    if (nQtyRewards < 0)
+    {
+        // This should never happen: negative number of rewards
+        return _Err("ExploreConnectReward() : TSNH negative rewards",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    nQtyRewards += 1;
+    if (txdb.AddrTxIsViable(ADDR_TX_REWARD, strAddr, nQtyRewards))
+    {
+        // This should never happen: reward record already exists
+        return _Err("ExploreConnectReward() : TSNH reward exists",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    if (!txdb.WriteAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
+    {
+        return _Err("ExploreConnectReward() : can't write qty rewards",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    ExploreOutput reward;
+    reward.Set(txid, nVout, nReward, nBalance);
+    if (!txdb.WriteAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards, reward))
+    {
+        return _Err("ExploreConnectReward() : can't write reward",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+
+   /***************************************************************
+    * 2. add the in-out
+    ***************************************************************/
+    int nQtyInOuts;
+    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+    {
+        return _Err("ExploreConnectReward() : can't read qty in-outs",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (nQtyInOuts < 0)
+    {
+        // This should never happen: negative number of in-outs
+        return _Err("ExploreConnectReward() : TSNH negative in-outs",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    nQtyInOuts += 1;
+    if (txdb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+    {
+        // This should never happen: in-out already exists
+        return _Err("ExploreConnectReward() : TSNH reward in-out exists",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+    {
+        return _Err("ExploreConnectReward() : can't write qty of in-outs",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    ExploreInOutLookup newInOut = ExploreInOutLookup::Reward(nQtyRewards);
+    if (!txdb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
+    {
+        return _Err("ExploreConnectReward() : can't write reward in-out",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (fDebugExplore && !fReindexExplore)
+    {
+        printf("EXPLORE connecting REWARD in-out (%d)\n"
+               "   %s - %d\n   %d:%s\n",
+               nQtyInOuts,
+               strAddr.c_str(), nQtyRewards,
+               nVout, txid.GetHex().c_str());
+    }
+
+   /***************************************************************
+    * 3. add the in-out to the iolist (vector of in-outs)
+    ***************************************************************/
+    int nQtyVIOStored;
+    if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
+    {
+        return _Err("ExploreConnectReward() : can't read qty vios",
+                    strAddr, nQtyVIOStored, txid, nVout);
+    }
+    if (nQtyVIOStored < 0)
+    {
+        // This should never happen: negative number of txs
+        return _Err("ExploreConnectReward() : TSNH negative txs",
+                    strAddr, nQtyVIOStored, txid, nVout);
+    }
+    int nQtyVIO = nQtyVIOStored;
+    ExploreInOutList iolist(nHeight, nVtx);
+    if (nQtyVIOStored > 0)
+    {
+        if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
+        {
+            return _Err("ExploreConnectReward() : can't read in-out list",
+                        strAddr, nQtyVIOStored, txid, nVout);
+        }
+    }
+    // A stake payout records nothing else for its address, so the list in
+    // hand should belong to an earlier tx, but check rather than assume.
+    uint256 txidStored;  // inits to 0 (false)
+    if (!iolist.vinouts.empty())
+    {
+        ExploreInOutLookup lastInOut(iolist.vinouts.front());
+        if (!ExploreReadInOutTxID(txdb, strAddr, lastInOut, txidStored))
+        {
+            return _Err("ExploreConnectReward() : can't read listed in-out",
+                        strAddr, lastInOut.GetID(), txid, nVout);
+        }
+    }
+    if ((nQtyVIOStored == 0) || (txidStored != txid))
+    {
+        // new tx: new record means new vio
+        nQtyVIO += 1;
+        if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+        {
+            return _Err("ExploreConnectReward() : can't write qty of txs",
+                        strAddr, nQtyVIO, txid, nVout);
+        }
+        iolist.Clear(nHeight, nVtx);
+    }
+    iolist.vinouts.push_back(newInOut.Get());
+    if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+    {
+        return _Err("ExploreConnectReward() : can't write vio",
+                    strAddr, nQtyVIO, txid, nVout);
+    }
+
+   /***************************************************************
+    * 4. update the value in (the reward is what was received)
+    ***************************************************************/
+    int64_t nValueIn;
+    if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+    {
+        return _Err("ExploreConnectReward() : can't read addr value in",
+                    strAddr, -1, txid, nVout);
+    }
+    nValueIn += nReward;
+    if (!txdb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+    {
+        return _Err("ExploreConnectReward() : can't write addr value in",
+                    strAddr, -1, txid, nVout);
+    }
+
+    return true;
+}
+
+
+// Exact reverse of ExploreConnectReward.
+static bool ExploreDisconnectReward(CTxDB& txdb,
+                                    const uint256& txid,
+                                    const string& strAddr,
+                                    const int nVout,
+                                    const int64_t nReward)
+{
+   /***************************************************************
+    * 1. remove the reward record
+    ***************************************************************/
+    int nQtyRewards;
+    if (!txdb.ReadAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
+    {
+        return _Err("ExploreDisconnectReward() : can't read qty rewards",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    if (nQtyRewards < 1)
+    {
+        // This should never happen: no reward to remove
+        return _Err("ExploreDisconnectReward() : TSNH no rewards",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    ExploreOutput storedReward;
+    if (!txdb.ReadAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards, storedReward))
+    {
+        return _Err("ExploreDisconnectReward() : can't read reward",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    if ((storedReward.txid != txid) ||
+        (storedReward.vout != nVout) ||
+        (storedReward.amount != nReward))
+    {
+        // This should never happen: stored reward doesn't match the tx
+        return _Err("ExploreDisconnectReward() : TSNH stored reward doesn't match",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    if (!txdb.RemoveAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards))
+    {
+        return _Err("ExploreDisconnectReward() : can't remove reward",
+                    strAddr, nQtyRewards, txid, nVout);
+    }
+    if (!txdb.WriteAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards - 1))
+    {
+        return _Err("ExploreDisconnectReward() : can't write qty rewards",
+                    strAddr, nQtyRewards - 1, txid, nVout);
+    }
+
+   /***************************************************************
+    * 2. remove the in-out
+    ***************************************************************/
+    int nQtyInOuts;
+    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+    {
+        return _Err("ExploreDisconnectReward() : can't read qty in-outs",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (nQtyInOuts < 1)
+    {
+        // This should never happen: no in-outs
+        return _Err("ExploreDisconnectReward() : TSNH no in-outs",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    ExploreInOutLookup storedInOut;
+    if (!txdb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
+    {
+        return _Err("ExploreDisconnectReward() : can't read in-out",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (!storedInOut.IsReward() || (storedInOut.GetID() != nQtyRewards))
+    {
+        // This should never happen: last in-out is not this reward
+        return _Err("ExploreDisconnectReward() : TSNH stored in-out doesn't match",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (!txdb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+    {
+        return _Err("ExploreDisconnectReward() : can't remove in-out",
+                    strAddr, nQtyInOuts, txid, nVout);
+    }
+    if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts - 1))
+    {
+        return _Err("ExploreDisconnectReward() : can't write qty in-outs",
+                    strAddr, nQtyInOuts - 1, txid, nVout);
+    }
+    if (fDebugExplore && !fReindexExplore)
+    {
+        printf("EXPLORE disconnecting REWARD in-out (%d)\n"
+               "   %s - %d\n   %d:%s\n",
+               nQtyInOuts - 1,
+               strAddr.c_str(), nQtyRewards,
+               nVout, txid.GetHex().c_str());
+    }
+
+   /***************************************************************
+    * 3. remove the in-out from the iolist (vector of in-outs)
+    ***************************************************************/
+    int nQtyVIO;
+    if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+    {
+        return _Err("ExploreDisconnectReward() : can't read qty vios",
+                    strAddr, nQtyVIO, txid, nVout);
+    }
+    if (nQtyVIO < 1)
+    {
+        // This should never happen: no txs
+        return _Err("ExploreDisconnectReward() : TSNH no txs",
+                    strAddr, nQtyVIO, txid, nVout);
+    }
+    ExploreInOutList iolist;
+    if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+    {
+        return _Err("ExploreDisconnectReward() : can't read vio",
+                    strAddr, nQtyVIO, txid, nVout);
+    }
+    if (iolist.vinouts.empty() || (storedInOut.Get() != iolist.vinouts.back()))
+    {
+        // This should never happen: vio is inconsistent
+        return _Err("ExploreDisconnectReward() : TSNH vio inconsistent",
+                    strAddr, nQtyVIO, txid, nVout);
+    }
+    iolist.vinouts.pop_back();
+    if (iolist.vinouts.empty())
+    {
+        if (!txdb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
+        {
+            return _Err("ExploreDisconnectReward() : TSNH can't remove vio",
+                        strAddr, nQtyVIO, txid, nVout);
+        }
+        if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO - 1))
+        {
+            return _Err("ExploreDisconnectReward() : TSNH can't write qty vios",
+                        strAddr, nQtyVIO - 1, txid, nVout);
+        }
+    }
+    else if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+    {
+        return _Err("ExploreDisconnectReward() : TSNH can't write vio",
+                    strAddr, nQtyVIO, txid, nVout);
+    }
+
+   /***************************************************************
+    * 4. update the value in
+    ***************************************************************/
+    int64_t nValueIn;
+    if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+    {
+        return _Err("ExploreDisconnectReward() : can't read addr value in",
+                    strAddr, -1, txid, nVout);
+    }
+    if (nReward > nValueIn)
+    {
+        // This should never happen: reward exceeds value in
+        return _Err("ExploreDisconnectReward() : TSNH reward exceeds value in",
+                    strAddr, -1, txid, nVout);
+    }
+    if (!txdb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn - nReward))
+    {
+        return _Err("ExploreDisconnectReward() : can't write addr value in",
+                    strAddr, -1, txid, nVout);
+    }
+
+    return true;
+}
+
+
 bool ExploreConnectInput(CTxDB& txdb,
                          const int nHeight,
                          const int nVtx,
@@ -136,7 +701,8 @@ bool ExploreConnectInput(CTxDB& txdb,
                          const uint256& txid,
                          vector<CTxOut>& vPrevOutRet,
                          MapBalanceCounts& mapAddressBalancesAddRet,
-                         set<int64_t>& setAddressBalancesRemoveRet)
+                         set<int64_t>& setAddressBalancesRemoveRet,
+                         const bool fMoneyFlow)
 {
     const CTxIn& txIn = tx.vin[n];
     const CTxOut txOut = GetOutputFor(txIn, mapInputs);
@@ -300,6 +866,9 @@ bool ExploreConnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
 
+      // ---- money flow: skipped for a stake payout (see ExploreGetStakeReward) ----
+      if (fMoneyFlow)
+      {
        /***************************************************************
         * 4. add the in-out
         ***************************************************************/
@@ -425,29 +994,11 @@ bool ExploreConnectInput(CTxDB& txdb,
             // but we want to do a sanity check. Also, this should be fast.
             uint256 txidOther;
             ExploreInOutLookup otherInOut(nOtherData);
-            if (otherInOut.IsInput())
+            if (!ExploreReadInOutTxID(txdb, strAddr, otherInOut, txidOther))
             {
-                ExploreInput otherIn;
-                if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddr, otherInOut.GetID(),
-                                     otherIn))
-                {
-                    return _Err("ExploreConnectInput() : can't read listed input",
-                                strAddr, otherInOut.GetID(), txid, n,
-                                txIn.prevout.hash, txIn.prevout.n);
-                }
-                txidOther = otherIn.txid;
-            }
-            else
-            {
-                ExploreOutput otherOut;
-                if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, otherInOut.GetID(),
-                                     otherOut))
-                {
-                    return _Err("ExploreConnectInput() : can't read listed output",
-                                strAddr, otherInOut.GetID(), txid, n,
-                                txIn.prevout.hash, txIn.prevout.n);
-                }
-                txidOther = otherOut.txid;
+                return _Err("ExploreConnectInput() : can't read listed in-out",
+                            strAddr, otherInOut.GetID(), txid, n,
+                            txIn.prevout.hash, txIn.prevout.n);
             }
             if (!txidStored)
             {
@@ -515,6 +1066,8 @@ bool ExploreConnectInput(CTxDB& txdb,
                         strAddr, -1, txid, n);
         }
 
+
+      }  // ---- end money flow ----
 
        /***************************************************************
         * 7. update the balance sets (for rich list, etc)
@@ -603,7 +1156,8 @@ bool ExploreConnectOutput(CTxDB& txdb,
                           const unsigned int n,
                           const uint256& txid,
                           MapBalanceCounts& mapAddressBalancesAddRet,
-                          set<int64_t>& setAddressBalancesRemoveRet)
+                          set<int64_t>& setAddressBalancesRemoveRet,
+                          const bool fMoneyFlow)
 {
     if (tx.IsCoinStake() && (n == 0))
     {
@@ -711,6 +1265,9 @@ bool ExploreConnectOutput(CTxDB& txdb,
                         strAddr, nQtyOutputs, txid, n);
         }
 
+      // ---- money flow: skipped for a stake payout (see ExploreGetStakeReward) ----
+      if (fMoneyFlow)
+      {
        /***************************************************************
         * 4. add the in-out
         ***************************************************************/
@@ -823,27 +1380,10 @@ bool ExploreConnectOutput(CTxDB& txdb,
             // but we need to do a sanity check. Also, this should be fast.
             uint256 txidOther;
             ExploreInOutLookup otherInOut(nOtherData);
-            if (otherInOut.IsInput())
+            if (!ExploreReadInOutTxID(txdb, strAddr, otherInOut, txidOther))
             {
-                ExploreInput otherIn;
-                if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddr, otherInOut.GetID(),
-                                     otherIn))
-                {
-                    return _Err("ExploreConnectOutput() : can't read listed input",
-                                strAddr, otherInOut.GetID(), txid, n);
-                }
-                txidOther = otherIn.txid;
-            }
-            else
-            {
-                ExploreOutput otherOut;
-                if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, otherInOut.GetID(),
-                                     otherOut))
-                {
-                    return _Err("ExploreConnectOutput() : can't read listed output",
-                                strAddr, otherInOut.GetID(), txid, n);
-                }
-                txidOther = otherOut.txid;
+                return _Err("ExploreConnectOutput() : can't read listed in-out",
+                            strAddr, otherInOut.GetID(), txid, n);
             }
             if (!txidStored)
             {
@@ -905,6 +1445,8 @@ bool ExploreConnectOutput(CTxDB& txdb,
             return _Err("ExploreConnectOutput() : can't write addr value in",
                         strAddr, -1, txid, n);
         }
+
+      }  // ---- end money flow ----
 
        /***************************************************************
         * 7. update the balance address sets (for rich list, etc)
@@ -1010,6 +1552,17 @@ bool ExploreConnectTx(CTxDB& txdb,
 
     int txflags = EXPLORE_TXFLAGS_NONE;
 
+    // A coinstake or claim paying its owner's coins back is recorded as its
+    // reward, not as money flow (see ExploreGetStakeReward): its UTXOs and
+    // balance are kept as usual, and a single stake reward stands in for its
+    // history entries.
+    string strStaker;
+    int nStakeVout = -1;
+    int64_t nStakeReward = 0;
+    const bool fStakeReward = ExploreGetStakeReward(tx, mapInputs, strStaker,
+                                                nStakeVout, nStakeReward);
+    const bool fMoneyFlow = !fStakeReward;
+
     vector<CTxOut> vPrevOut;
     if (tx.IsCoinBase())
     {
@@ -1028,7 +1581,8 @@ bool ExploreConnectTx(CTxDB& txdb,
                                 tx, n, mapInputs, txid,
                                 vPrevOut,
                                 mapAddressBalancesAdd,
-                                setAddressBalancesRemove);
+                                setAddressBalancesRemove,
+                                fMoneyFlow);
         }
     }
 
@@ -1038,7 +1592,8 @@ bool ExploreConnectTx(CTxDB& txdb,
                              nHeight, nVtx,
                              tx, n, txid,
                              mapAddressBalancesAdd,
-                             setAddressBalancesRemove);
+                             setAddressBalancesRemove,
+                             fMoneyFlow);
 
         const CTxOut txOut = tx.vout[n];
         const CScript &script = txOut.scriptPubKey;
@@ -1101,6 +1656,16 @@ bool ExploreConnectTx(CTxDB& txdb,
         }  // switch
     }
 
+    // a pure wash (reward 0) has nothing to show
+    if (fStakeReward && (nStakeReward > 0))
+    {
+        if (!ExploreConnectReward(txdb, nHeight, nVtx, txid,
+                                  strStaker, nStakeVout, nStakeReward))
+        {
+            return false;
+        }
+    }
+
     VecDest vFrom;
     ExploreGetDestinations(vPrevOut, vFrom);
     VecDest vTo;
@@ -1110,6 +1675,17 @@ bool ExploreConnectTx(CTxDB& txdb,
                      vFrom, vTo, txflags);
 
     txdb.WriteExploreTx(txid, txInfo);
+
+    // Movement index: append if this transaction moved value between parties.
+    int64_t nMoveValue = 0;
+    if (IsMovement(vFrom, vTo, nMoveValue))
+    {
+        int nQty = 0;
+        txdb.ReadMovementQty(nQty);
+        nQty += 1;
+        txdb.WriteMovement(nQty, ExploreMovement(txid, nHeight, nMoveValue));
+        txdb.WriteMovementQty(nQty);
+    }
 
     UpdateMapAddressBalances(mapAddressBalancesAdd,
                              setAddressBalancesRemove,
@@ -1163,7 +1739,8 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                              const unsigned int n,
                              const uint256& txid,
                              MapBalanceCounts& mapAddressBalancesAddRet,
-                             set<int64_t>& setAddressBalancesRemoveRet)
+                             set<int64_t>& setAddressBalancesRemoveRet,
+                             const bool fMoneyFlow)
 {
     const CTxOut& txOut = tx.vout[n];
     const int64_t nValue = txOut.nValue;
@@ -1273,6 +1850,9 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                         strAddr, nQtyOutputs, txid, n);
         }
 
+      // ---- money flow: skipped for a stake payout (see ExploreGetStakeReward) ----
+      if (fMoneyFlow)
+      {
        /***************************************************************
         * 3. remove the in-out
         ***************************************************************/
@@ -1302,10 +1882,10 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
             return _Err("ExploreDisconnectOutput() : TSNH stored in-out doesn't match",
                         strAddr, nQtyInOuts, txid, n);
         }
-        if (storedInOut.IsInput())
+        if (!storedInOut.IsOutput())
         {
-            // This should never happen, stored is an input
-            return _Err("ExploreDisconnectOutput() : TSNH stored is an input",
+            // This should never happen, stored is not an output
+            return _Err("ExploreDisconnectOutput() : TSNH stored is not an output",
                         strAddr, nQtyInOuts, txid, n);
         }
         // finalize removal
@@ -1405,6 +1985,8 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
             }
         }
 
+      }  // ---- end money flow ----
+
        /***************************************************************
         * 5. update the balance
         ***************************************************************/
@@ -1431,6 +2013,8 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
        /***************************************************************
         * 6. update the value in (removed output decreases value in)
         ***************************************************************/
+      if (fMoneyFlow)  // skipped for a stake payout, like steps 3 and 4
+      {
         int64_t nValueIn;
         if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
         {
@@ -1450,6 +2034,8 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
             return _Err("ExploreDisconnectOutput() : can't write addr value in",
                         strAddr, -1, txid, n);
         }
+
+      }
 
        /***************************************************************
         * 7. update the balance sets (for rich list, etc)
@@ -1537,7 +2123,8 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                             const MapPrevTx& mapInputs,
                             const uint256& txid,
                             MapBalanceCounts& mapAddressBalancesAddRet,
-                            set<int64_t>& setAddressBalancesRemoveRet)
+                            set<int64_t>& setAddressBalancesRemoveRet,
+                            const bool fMoneyFlow)
 {
     const CTxIn& txIn = tx.vin[n];
     const CTxOut txOut = GetOutputFor(txIn, mapInputs);
@@ -1623,6 +2210,9 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
 
 
+      // ---- money flow: skipped for a stake payout (see ExploreGetStakeReward) ----
+      if (fMoneyFlow)
+      {
        /***************************************************************
         * 2. remove the in-out
         ***************************************************************/
@@ -1655,10 +2245,10 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                         strAddr, nQtyInOuts, txid, n,
                         txIn.prevout.hash, txIn.prevout.n);
         }
-        if (storedInOut.IsOutput())
+        if (!storedInOut.IsInput())
         {
-            // This should never happen, stored is an output
-            return _Err("ExploreDisconnectInput() : TSNH stored is an output",
+            // This should never happen, stored is not an input
+            return _Err("ExploreDisconnectInput() : TSNH stored is not an input",
                         strAddr, nQtyInOuts, txid, n,
                         txIn.prevout.hash, txIn.prevout.n);
         }
@@ -1770,6 +2360,8 @@ bool ExploreDisconnectInput(CTxDB& txdb,
             }
         }
 
+      }  // ---- end money flow ----
+
        /***************************************************************
         * 4. mark the prevout as unspent
         ***************************************************************/
@@ -1863,6 +2455,8 @@ bool ExploreDisconnectInput(CTxDB& txdb,
        /***************************************************************
         * 6. update the value out (removed input decreases value out)
         ***************************************************************/
+      if (fMoneyFlow)  // skipped for a stake payout, like steps 2 and 3
+      {
         int64_t nValueOut;
         if (!txdb.ReadAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
         {
@@ -1883,6 +2477,8 @@ bool ExploreDisconnectInput(CTxDB& txdb,
             return _Err("ExploreDisconnectInput() : can't write addr value out",
                         strAddr, -1, txid, n);
         }
+
+      }
 
        /***************************************************************
         * 7. update the balance address sets (for rich list, etc)
@@ -1980,13 +2576,54 @@ bool ExploreDisconnectTx(CTxDB& txdb, const CTransaction &tx)
 
     uint256 txid = tx.GetHash();
 
+    // Movement index: pop this transaction if it is the most recent entry.
+    //
+    // Disconnection runs in exact reverse of connection -- blocks unwind from
+    // the tip, and ExploreDisconnectBlock walks a block's transactions with
+    // BOOST_REVERSE_FOREACH -- so a transaction that was indexed is
+    // necessarily the last record. Matching on txid rather than recomputing
+    // IsMovement() means the two paths cannot disagree about what qualified,
+    // which is what would silently desynchronise the counter.
+    {
+        int nQty = 0;
+        txdb.ReadMovementQty(nQty);
+        if (nQty > 0)
+        {
+            ExploreMovement move;
+            if (txdb.ReadMovement(nQty, move) && (move.txid == txid))
+            {
+                txdb.RemoveMovement(nQty);
+                txdb.WriteMovementQty(nQty - 1);
+            }
+        }
+    }
+
+    // Mirror the connect-time stake payout decision (see ExploreConnectTx). It
+    // depends only on the tx and the outputs it spends, so it comes out the
+    // same. The reward was connected last, so it is removed first.
+    string strStaker;
+    int nStakeVout = -1;
+    int64_t nStakeReward = 0;
+    const bool fStakeReward = ExploreGetStakeReward(tx, mapInputs, strStaker,
+                                                nStakeVout, nStakeReward);
+    const bool fMoneyFlow = !fStakeReward;
+    if (fStakeReward && (nStakeReward > 0))
+    {
+        if (!ExploreDisconnectReward(txdb, txid, strStaker,
+                                     nStakeVout, nStakeReward))
+        {
+            return false;
+        }
+    }
+
     // outputs (iterate backwards)
     for (int n = tx.vout.size() - 1; n >= 0; --n)
     {
 
         ExploreDisconnectOutput(txdb, tx, (unsigned int)n, txid,
                                 mapAddressBalancesAdd,
-                                setAddressBalancesRemove);
+                                setAddressBalancesRemove,
+                                fMoneyFlow);
     }
 
     if (!tx.IsCoinBase())
@@ -1996,7 +2633,8 @@ bool ExploreDisconnectTx(CTxDB& txdb, const CTransaction &tx)
         {
             ExploreDisconnectInput(txdb, tx, (unsigned int)n, mapInputs, txid,
                                    mapAddressBalancesAdd,
-                                   setAddressBalancesRemove);
+                                   setAddressBalancesRemove,
+                                   fMoneyFlow);
         }
     }
 

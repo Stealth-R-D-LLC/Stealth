@@ -18,6 +18,7 @@
 #include <leveldb/write_batch.h>
 
 class ExploreTx;
+class ExploreMovement;
 
 ///////////////////////////////////////////////////////////////////////////////
 // LevelDB Keys
@@ -362,6 +363,22 @@ public:
     bool ReadExploreTx(const uint256& txid, ExploreTx& extxRet);
     bool WriteExploreTx(const uint256& txid, const ExploreTx& extx);
     bool RemoveExploreTx(const uint256& txid);
+
+    // Movement index (see ExploreMovement.hpp). A dense sequence 1..qty of
+    // transactions that moved value between parties, appended as blocks
+    // connect and unwound as they disconnect.
+    bool ReadMovementQty(int& qtyRet);
+    bool WriteMovementQty(const int& qty);
+    bool ReadMovement(const int& n, ExploreMovement& moveRet);
+    bool WriteMovement(const int& n, const ExploreMovement& move);
+    bool RemoveMovement(const int& n);
+
+    // Explore index version (see EXPLORE_DB_VERSION). An index written
+    // before versioning has no record and reads as version 1.
+    bool ReadExploreVersion(int& nVersionRet);
+    bool WriteExploreVersion(int nVersion);
+    // whether any explore index has been started (the genesis block writes it)
+    bool HasExploreSentinel();
 
     bool ReadTxIndex(uint256 hash, CTxIndex& txindex);
     bool UpdateTxIndex(uint256 hash, const CTxIndex& txindex);

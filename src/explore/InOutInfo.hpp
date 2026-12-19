@@ -16,7 +16,9 @@ public:
     {
         no_type = 0,
         input_type = 1,
-        output_type = 2
+        output_type = 2,
+        // a stake reward, carried in inout.output (see ADDR_TX_REWARD)
+        reward_type = 3
     };
 
     typedef union inout_t
@@ -52,6 +54,10 @@ public:
               const int vtxIn,
               const ExploreOutput& outputIn);
 
+    void SetReward(const int heightIn,
+                   const int vtxIn,
+                   const ExploreOutput& rewardIn);
+
     bool operator < (const InOutInfo& other) const;
     bool operator > (const InOutInfo& other) const;
 
@@ -60,6 +66,7 @@ public:
 
     bool IsInput() const;
     bool IsOutput() const;
+    bool IsReward() const;
 
     const uint256* GetTxID() const;
     int GetN() const;

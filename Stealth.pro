@@ -18,7 +18,7 @@ win32 {
 
 TEMPLATE = app
 TARGET = "Stealth Qt"
-VERSION = 3.4.0.0
+VERSION = 3.4.1.0
 INCLUDEPATH += src src/json src/qt src/tor
 INCLUDEPATH += src/tor/adapter src/tor/common src/tor/ext
 INCLUDEPATH += src/tor/ext/curve25519_donna src/tor/ext/ed25519/donna
@@ -77,6 +77,7 @@ macx {
 
 DEFINES += QT_GUI BOOST_THREAD_USE_LIB BOOST_SPIRIT_THREADSAFE \
            BOOST_THREAD_PROVIDES_GENERIC_SHARED_MUTEX_ON_WIN \
+           BOOST_ENABLE_ASSERT_HANDLER \
            __NO_SYSTEM_INCLUDES
 
 win32 {

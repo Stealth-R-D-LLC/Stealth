@@ -12,6 +12,7 @@
 #include "ui_interface.h"
 #include "onionseed.h"
 #include "dnsseed.h"
+#include "bitcoinrpc.h"   // StopRPCServer()
 
 #ifdef WIN32
 #include <string.h>
@@ -2207,6 +2208,24 @@ void ThreadMessageHandler(void* parg)
     printf("ThreadMessageHandler exited\n");
 }
 
+// Stream failures (e.g. "CDataStream::read() : end of data") raised while
+// handling a peer's traffic must not escape the message handler thread:
+// PrintException() rethrows, which would terminate the whole client.
+// Log it, penalize the peer modestly, and move on to the next peer.
+static const int MSGHAND_STREAM_FAILURE_DOS = 10;
+
+static void HandlePeerStreamFailure(CNode* pnode,
+                                    const char* pszWhere,
+                                    const std::ios_base::failure& e)
+{
+    printf("ThreadMessageHandler2(): %s : stream failure from peer %s:\n"
+           "   %s\n",
+           pszWhere,
+           pnode->addrName.c_str(),
+           e.what());
+    pnode->Misbehaving(MSGHAND_STREAM_FAILURE_DOS);
+}
+
 void ThreadMessageHandler2(void* parg)
 {
     printf("ThreadMessageHandler2 started\n");
@@ -2247,7 +2266,17 @@ void ThreadMessageHandler2(void* parg)
                 TRY_LOCK(pnode->cs_vRecv, lockRecv);
                 if (lockRecv)
                 {
-                    ProcessMessages(pnode);
+                    try
+                    {
+                        ProcessMessages(pnode);
+                    }
+                    catch (std::ios_base::failure& e)
+                    {
+                        HandlePeerStreamFailure(pnode, "ProcessMessages", e);
+                        // Drop the unparseable data so the same bytes
+                        // don't throw again on every pass.
+                        pnode->vRecv.clear();
+                    }
                 }
             }
             if (fShutdown)
@@ -2260,7 +2289,14 @@ void ThreadMessageHandler2(void* parg)
                 TRY_LOCK(pnode->cs_vSend, lockSend);
                 if (lockSend)
                 {
-                    SendMessages(pnode, pnode == pnodeTrickle);
+                    try
+                    {
+                        SendMessages(pnode, pnode == pnodeTrickle);
+                    }
+                    catch (std::ios_base::failure& e)
+                    {
+                        HandlePeerStreamFailure(pnode, "SendMessages", e);
+                    }
                 }
             }
             if (fShutdown)
@@ -2719,6 +2755,10 @@ bool StopNode()
     printf("StopNode()\n");
     fShutdown = true;
     nTransactionsUpdated++;
+    // Release the RPC side explicitly. Both the listener and the per-connection
+    // handlers block on io that only completes when a client does something, so
+    // setting fShutdown is not on its own enough to bring either of them down.
+    StopRPCServer();
     int64_t nStart = GetTime();
 
     if (semOutbound)
