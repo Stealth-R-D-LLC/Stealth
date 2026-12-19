@@ -1334,7 +1334,9 @@ bool CTxDB::LoadBlockIndex()
     if (pindexBest->nHeight == nReplayHeight)
     {
         // Replay loop will cycle at least once, for the genesis block
-        if (pindexBest != pindexGenesisBlock)
+        // pindexBest and pindexGenesisBlock are separate copies,
+        // so compare their hashes, not the pointers
+        if (pindexBest->GetBlockHash() != pindexGenesisBlock->GetBlockHash())
         {
             return error("CTxDB::LoadBlockIndex(): TSNH not genesis:\n"
                             "  %s", pindexBest->GetBlockHash().ToString().c_str());
