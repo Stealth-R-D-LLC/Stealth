@@ -788,7 +788,8 @@ public:
                       unsigned int nBlockSize = 1,
                       enum GetMinFee_mode mode = GMF_BLOCK,
                       bool fCheckDepth = true,
-                      bool fMiner = false) const;
+                      bool fMiner = false,
+                      CTxDB* ptxdb = NULL) const;
 
     bool ReadFromDisk(CDiskTxPos pos, FILE** pfileRet = NULL)
     {
@@ -2295,10 +2296,15 @@ public:
             }
             else
             {
-                // This should never happen: index not in lookup
-                throw std::runtime_error(
-                    strprintf("CBlockLocator::Set() : TSNH: no index at %d",
-                              nHeight));
+                // mapBlockLookup holds only the main chain, so a locator
+                // started from a side-chain block above the best height
+                // (e.g. the last block of an inv bundle for a heavier
+                // branch that failed to connect) has no lookup here.
+                // Step back through pprev instead.
+                for (int i = 0; pmemIndex && i < nStep; i++)
+                {
+                    pmemIndex = pmemIndex->pprev;
+                }
             }
 
             // Exponentially larger steps back

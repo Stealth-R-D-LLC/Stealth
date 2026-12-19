@@ -2135,6 +2135,47 @@ uint64_t CTransaction::GetFeeworkLimit(unsigned int nBlockSize,
 //         * hash <= max feework limit
 //    * feework is last output
 //    * only 1 feework per tx
+// Returns true if the block holding txindex is in the main chain, or is
+// an ancestor of pmemIndexTip. During Reorganize() the branch being
+// connected is not yet the main chain (IsInMainChain() relies on pnext,
+// which is only updated after the reorg commits), so inputs confirmed
+// earlier on that branch must be recognized by ancestry instead.
+static bool IsFeeworkInputConfirmed(const CTxIndex& txindex,
+                                    const CBlockMemIndex* pmemIndexTip,
+                                    CTxDB* ptxdb)
+{
+    CBlock block;
+    if (!block.ReadFromDisk(txindex.pos.nFile, txindex.pos.nBlockPos, false))
+    {
+        return false;
+    }
+    CMapBlockIndex::iterator mi = mapBlockIndex.find(block.GetHash());
+    if ((mi == mapBlockIndex.end()) || (mi->second == NULL))
+    {
+        return false;
+    }
+    const CBlockMemIndex* pmemIndexInput = mi->second;
+    if (pmemIndexInput->IsInMainChain())
+    {
+        return true;
+    }
+    if (pmemIndexTip == NULL)
+    {
+        return false;
+    }
+    int nInputHeight = GetMemIndexHeight("IsFeeworkInputConfirmed",
+                                         pmemIndexInput, ptxdb);
+    int nHeight = GetMemIndexHeight("IsFeeworkInputConfirmed",
+                                    pmemIndexTip, ptxdb);
+    const CBlockMemIndex* pmemIndex = pmemIndexTip;
+    while (pmemIndex && (nHeight > nInputHeight))
+    {
+        pmemIndex = pmemIndex->pprev;
+        nHeight -= 1;
+    }
+    return (pmemIndex == pmemIndexInput);
+}
+
 bool CTransaction::CheckFeework(Feework &feework,
                                 bool fRequired,
                                 FeeworkBuffer& buffer,
@@ -2142,7 +2183,8 @@ bool CTransaction::CheckFeework(Feework &feework,
                                 unsigned int nBlockSize,
                                 enum GetMinFee_mode mode,
                                 bool fCheckDepth,
-                                bool fMiner) const
+                                bool fMiner,
+                                CTxDB* ptxdb) const
 {
     if (vout.empty())
     {
@@ -2261,13 +2303,17 @@ bool CTransaction::CheckFeework(Feework &feework,
         // TODO: Put whatever we find here into a map that travels
         //       with the TxPriority so we don't have to repeat
         //       these lookups again.
-        CTxDB txdb("r");
+        // Use the caller's txdb when given: inside ConnectBlock() during a
+        // reorganization, the tx indices of the branch being connected are
+        // only in that txdb's uncommitted batch, invisible to a fresh CTxDB.
+        CTxDB txdbLocal("r");
+        CTxDB& txdb = ptxdb ? *ptxdb : txdbLocal;
         map<uint256, CTxIndex> mapUnused;
         MapPrevTx mapInputs;
         bool fInvalid;
         if (!FetchInputs(txdb, mapUnused, false, true, mapInputs, fInvalid))
         {
-            printf("CheckFeework() : could not fetch inputs for\n  %s",
+            printf("CheckFeework() : could not fetch inputs for\n  %s\n",
                    GetHash().ToString().c_str());
             feework.status = Feework::INPUTERROR;
             return false;
@@ -2275,7 +2321,9 @@ bool CTransaction::CheckFeework(Feework &feework,
         MapPrevTx::const_iterator it;
         for (it = mapInputs.begin(); it != mapInputs.end(); ++it)
         {
-            if (it->second.first.GetDepthInMainChain() < 1)
+            if (!IsFeeworkInputConfirmed(it->second.first,
+                                         pmemIndexBlock,
+                                         &txdb))
             {
                 printf("CheckFeework() : input not in main chain for\n  %s",
                        GetHash().ToString().c_str());
@@ -3869,7 +3917,8 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs,
                                                        PROTOCOL_VERSION);
                     CheckFeework(feework, true, bfrFeeworkValidator,
                                  (fInBlock && pmemIndexBlock->pprev) ?
-                                       pmemIndexBlock->pprev : pmemIndexBlock);
+                                       pmemIndexBlock->pprev : pmemIndexBlock,
+                                 1, GMF_BLOCK, true, false, &txdb);
                 }
                 if (feework.IsInsufficient())
                 {
