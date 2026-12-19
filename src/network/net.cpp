@@ -27,9 +27,6 @@
 
 extern unsigned short onion_port;
 
-extern "C" {
-    int tor_main(int argc, char *argv[]);
-}
 
 
 
@@ -2602,14 +2599,19 @@ static void run_tor() {
     string logDecl = "notice file " + GetDataDir().string() +
                           "/tor/tor.log";
 
-    char* argv[4];
+    char* argv[6];
 
     argv[0] = (char*)"tor";
     argv[1] = (char*)"--hush";
     argv[2] = (char*)"--Log";
     argv[3] = (char*)logDecl.c_str();
+    // Leave SIGTERM, SIGINT, SIGHUP, etc. to the node. Otherwise Tor takes
+    // them over: on SIGTERM it would exit alone, leaving the node running
+    // without Tor. The node stops Tor itself with shutdown_tor().
+    argv[4] = (char*)"__DisableSignalHandlers";
+    argv[5] = (char*)"1";
 
-    tor_main(4, argv);
+    run_tor_main(6, argv);
 }
 
 
@@ -2626,7 +2628,7 @@ void StartTor(void* parg)
       PrintException(&e, "StartTor()");
     }
 
-    printf("Onion thread exited.");
+    printf("Onion thread exited.\n");
 
 }
 

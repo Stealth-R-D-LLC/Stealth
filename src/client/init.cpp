@@ -86,6 +86,8 @@ void Shutdown(void* parg)
         nTransactionsUpdated++;
         bitdb.Flush(false);
         StopNode();
+        // Stop Tor before exit() tears down OpenSSL under its thread.
+        shutdown_tor();
         bitdb.Flush(true);
         boost::filesystem::remove(GetPidFile());
         UnregisterWallet(pwalletMain);
@@ -425,6 +427,10 @@ bool AppInit2()
     {
         fprintf(stderr, "Failed to set SIGHUP.\n");
     }
+    // A write to a closed socket should fail, not kill the process. The
+    // built-in Tor used to ignore SIGPIPE for us, but it no longer installs
+    // process signal handlers (see run_tor()).
+    signal(SIGPIPE, SIG_IGN);
 #endif
 
     // ********************************************************* Step 2: parameter interactions
