@@ -5,6 +5,7 @@
 #include "main.h"
 #include "bitcoinrpc.h"
 #include "txdb-leveldb.h"
+#include "exploredb-leveldb.h"
 #include "base58.h"
 
 #include "AddrInOutInfo.hpp"
@@ -99,7 +100,7 @@ void GetInputInfo(CTxDB& txdb,
                    vector<AddrTxInfo>& vRet)
 {
     ExploreInput input;
-    if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddress, id, input))
+    if (!txdb.Explore().ReadAddrTx(ADDR_TX_INPUT, strAddress, id, input))
     {
         throw runtime_error("TSNH: Problem reading input.");
     }
@@ -115,7 +116,7 @@ void GetInputInfo(CTxDB& txdb,
     if (fMakeNew)
     {
         ExploreTx extx;
-        if (!txdb.ReadExploreTx(input.txid, extx))
+        if (!txdb.Explore().ReadExploreTx(input.txid, extx))
         {
             throw runtime_error("TSNH: Problem reading transaction.");
         }
@@ -154,14 +155,14 @@ void GetOutputInfo(CTxDB& txdb,
                    vector<AddrTxInfo>& vRet)
 {
     ExploreOutput output;
-    if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddress, id, output))
+    if (!txdb.Explore().ReadAddrTx(ADDR_TX_OUTPUT, strAddress, id, output))
     {
         throw runtime_error("TSNH: Problem reading output.");
     }
     if (vRet.empty() || (*vRet.back().GetTxID() != output.txid))
     {
         ExploreTx extx;
-        if (!txdb.ReadExploreTx(output.txid, extx))
+        if (!txdb.Explore().ReadExploreTx(output.txid, extx))
         {
             throw runtime_error("TSNH: Problem reading transaction.");
         }
@@ -203,14 +204,14 @@ void GetRewardInfo(CTxDB& txdb,
                    vector<AddrTxInfo>& vRet)
 {
     ExploreOutput reward;
-    if (!txdb.ReadAddrTx(ADDR_TX_REWARD, strAddress, id, reward))
+    if (!txdb.Explore().ReadAddrTx(ADDR_TX_REWARD, strAddress, id, reward))
     {
         throw runtime_error("TSNH: Problem reading stake reward.");
     }
     if (vRet.empty() || (*vRet.back().GetTxID() != reward.txid))
     {
         ExploreTx extx;
-        if (!txdb.ReadExploreTx(reward.txid, extx))
+        if (!txdb.Explore().ReadExploreTx(reward.txid, extx))
         {
             throw runtime_error("TSNH: Problem reading transaction.");
         }
@@ -240,7 +241,7 @@ void ReadInOutRecord(CTxDB& txdb,
 {
     if (inoutinfo.IsInput())
     {
-        if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddress, GetInOutID(nData),
+        if (!txdb.Explore().ReadAddrTx(ADDR_TX_INPUT, strAddress, GetInOutID(nData),
                              inoutinfo.inout.input))
         {
             throw runtime_error("TSNH: Problem reading input.");
@@ -248,7 +249,7 @@ void ReadInOutRecord(CTxDB& txdb,
     }
     else if (inoutinfo.IsReward())
     {
-        if (!txdb.ReadAddrTx(ADDR_TX_REWARD, strAddress, GetInOutID(nData),
+        if (!txdb.Explore().ReadAddrTx(ADDR_TX_REWARD, strAddress, GetInOutID(nData),
                              inoutinfo.inout.output))
         {
             throw runtime_error("TSNH: Problem reading stake reward.");
@@ -256,7 +257,7 @@ void ReadInOutRecord(CTxDB& txdb,
     }
     else
     {
-        if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddress, GetInOutID(nData),
+        if (!txdb.Explore().ReadAddrTx(ADDR_TX_OUTPUT, strAddress, GetInOutID(nData),
                              inoutinfo.inout.output))
         {
             throw runtime_error("TSNH: Problem reading output.");
@@ -270,7 +271,7 @@ void GetInOut(CTxDB& txdb,
               vector<AddrTxInfo>& vAddrTxRet)
 {
     ExploreInOutLookup inout;
-    if (!txdb.ReadAddrTx(ADDR_TX_INOUT, strAddress, id, inout))
+    if (!txdb.Explore().ReadAddrTx(ADDR_TX_INOUT, strAddress, id, inout))
     {
         throw runtime_error("TSNH: Problem reading inout.");
     }
@@ -310,43 +311,43 @@ void GetAddrInfo(const string& strAddress, Object& objRet)
 {
     CTxDB txdb;
 
-    if (!txdb.AddrValueIsViable(ADDR_BALANCE, strAddress))
+    if (!txdb.Explore().AddrValueIsViable(ADDR_BALANCE, strAddress))
     {
         throw runtime_error("Address does not exist.");
     }
 
     int64_t nBalance;
-    if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddress, nBalance))
+    if (!txdb.Explore().ReadAddrValue(ADDR_BALANCE, strAddress, nBalance))
     {
          throw runtime_error("TSNH: Can't read balance.");
     }
 
     int nQtyVIO;
-    if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddress, nQtyVIO))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_VIO, strAddress, nQtyVIO))
     {
          throw runtime_error("TSNH: Can't read number of transactions.");
     }
 
     int nQtyOutputs;
-    if (!txdb.ReadAddrQty(ADDR_QTY_OUTPUT, strAddress, nQtyOutputs))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_OUTPUT, strAddress, nQtyOutputs))
     {
          throw runtime_error("TSNH: Can't read number of outputs.");
     }
 
     int64_t nValueIn;
-    if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddress, nValueIn))
+    if (!txdb.Explore().ReadAddrValue(ADDR_VALUEIN, strAddress, nValueIn))
     {
          throw runtime_error("TSNH: Can't read total value in.");
     }
 
     int nQtyInputs;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INPUT, strAddress, nQtyInputs))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INPUT, strAddress, nQtyInputs))
     {
          throw runtime_error("TSNH: Can't read number of inputs.");
     }
 
     int64_t nValueOut;
-    if (!txdb.ReadAddrValue(ADDR_VALUEOUT, strAddress, nValueOut))
+    if (!txdb.Explore().ReadAddrValue(ADDR_VALUEOUT, strAddress, nValueOut))
     {
          throw runtime_error("TSNH: Can't read total value out.");
     }
@@ -395,7 +396,7 @@ void GetAddrTx(CTxDB& txdb,
                AddrTxInfo& addrtxRet)
 {
     ExploreInOutList vIO;
-    if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddress, i, vIO))
+    if (!txdb.Explore().ReadAddrList(ADDR_LIST_VIO, strAddress, i, vIO))
     {
         throw runtime_error("TSNH: Can't read transaction in-outs");
     }
@@ -412,7 +413,7 @@ void GetAddrTx(CTxDB& txdb,
         const uint256* ptxid = inoutinfo.GetTxID();
         if (addrtxRet.extx.IsNull())
         {
-            if (!txdb.ReadExploreTx(*ptxid, addrtxRet.extx))
+            if (!txdb.Explore().ReadExploreTx(*ptxid, addrtxRet.extx))
             {
                 throw runtime_error("TSNH: Problem reading transaction.");
             }
@@ -505,13 +506,13 @@ bool GetAddrInOuts(CTxDB& txdb,
                    const string& strAddress,
                    vector<HDTxInfo>& vHDTxRet)
 {
-    if (!txdb.AddrValueIsViable(ADDR_BALANCE, strAddress))
+    if (!txdb.Explore().AddrValueIsViable(ADDR_BALANCE, strAddress))
     {
         return false;
     }
 
     int nQtyInOuts;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
     {
          throw runtime_error("TSNH: Can't read number of in-outs.");
     }
@@ -604,13 +605,13 @@ Value getaddressbalance(const Array &params, bool fHelp)
 
     CTxDB txdb;
 
-    if (!txdb.AddrValueIsViable(ADDR_BALANCE, strAddress))
+    if (!txdb.Explore().AddrValueIsViable(ADDR_BALANCE, strAddress))
     {
         throw runtime_error("Address does not exist.");
     }
 
     int64_t nBalance;
-    if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddress, nBalance))
+    if (!txdb.Explore().ReadAddrValue(ADDR_BALANCE, strAddress, nBalance))
     {
          throw runtime_error("TSNH: Can't read balance.");
     }
@@ -657,7 +658,7 @@ Value getaddressinputs(const Array &params, bool fHelp)
     CTxDB txdb;
 
     int nQtyInputs;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INPUT, strAddress, nQtyInputs))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INPUT, strAddress, nQtyInputs))
     {
          throw runtime_error("TSNH: Can't read number of inputs.");
     }
@@ -736,7 +737,7 @@ Value getaddressoutputs(const Array &params, bool fHelp)
     CTxDB txdb;
 
     int nQtyOutputs;
-    if (!txdb.ReadAddrQty(ADDR_QTY_OUTPUT, strAddress, nQtyOutputs))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_OUTPUT, strAddress, nQtyOutputs))
     {
          throw runtime_error("TSNH: Can't read number of outputs.");
     }
@@ -820,7 +821,7 @@ Value getaddresstxspg(const Array &params, bool fHelp)
     CTxDB txdb;
 
     int nQtyTxs;
-    if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddress, nQtyTxs))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_VIO, strAddress, nQtyTxs))
     {
          throw runtime_error("TSNH: Can't read number of transactions.");
     }
@@ -880,7 +881,7 @@ Value getaddressinouts(const Array &params, bool fHelp)
     CTxDB txdb;
 
     int nQtyInOuts;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
     {
          throw runtime_error("TSNH: Can't read number of in-outs.");
     }
@@ -959,7 +960,7 @@ Value getaddressinoutspg(const Array &params, bool fHelp)
     CTxDB txdb;
 
     int nQtyInOuts;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
+    if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
     {
          throw runtime_error("TSNH: Can't read number of in-outs.");
     }
@@ -1125,13 +1126,13 @@ Value gethdaccountpg(const Array &params, bool fHelp)
             address.Set(keyID);
             string strAddress = address.ToString();
 
-            if (!txdb.AddrValueIsViable(ADDR_BALANCE, strAddress))
+            if (!txdb.Explore().AddrValueIsViable(ADDR_BALANCE, strAddress))
             {
                 break;
             }
 
             int nQtyTxs;
-            if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddress, nQtyTxs))
+            if (!txdb.Explore().ReadAddrQty(ADDR_QTY_VIO, strAddress, nQtyTxs))
             {
                  throw runtime_error("TSNH: Can't read number of vios.");
             }
@@ -1144,7 +1145,7 @@ Value gethdaccountpg(const Array &params, bool fHelp)
             for (int i = 1; i <= nQtyTxs; ++i)
             {
                 ExploreInOutList vIO;
-                if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddress, i, vIO))
+                if (!txdb.Explore().ReadAddrList(ADDR_LIST_VIO, strAddress, i, vIO))
                 {
                     throw runtime_error("TSNH: Can't read transaction in-outs");
                 }
@@ -1238,7 +1239,7 @@ Value gethdaccountpg(const Array &params, bool fHelp)
                 }
                 if (hdtx.extx.IsNull())
                 {
-                    if (!txdb.ReadExploreTx(*ptxid, hdtx.extx))
+                    if (!txdb.Explore().ReadExploreTx(*ptxid, hdtx.extx))
                     {
                         throw runtime_error("TSNH: Problem reading transaction.");
                     }
@@ -1359,13 +1360,13 @@ Value gethdaddresses(const Array &params, bool fHelp)
     {
         CPubKey pubKey;
         string strAddress = GetHDChildAddress(hdExternal, nChild, pubKey);
-        if (!txdb.AddrValueIsViable(ADDR_BALANCE, strAddress))
+        if (!txdb.Explore().AddrValueIsViable(ADDR_BALANCE, strAddress))
         {
             vExternalKeys.push_back(make_tuple(pubKey, strAddress, 0));
             break;
         }
         int nQtyInOuts;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
+        if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
         {
             throw runtime_error("TSNH: Can't read number of in-outs.");
         }
@@ -1378,13 +1379,13 @@ Value gethdaddresses(const Array &params, bool fHelp)
     {
         CPubKey pubKey;
         string strAddress = GetHDChildAddress(hdChange, nChild, pubKey);
-        if (!txdb.AddrValueIsViable(ADDR_BALANCE, strAddress))
+        if (!txdb.Explore().AddrValueIsViable(ADDR_BALANCE, strAddress))
         {
             vChangeKeys.push_back(make_tuple(pubKey, strAddress, 0));
             break;
         }
         int nQtyInOuts;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
+        if (!txdb.Explore().ReadAddrQty(ADDR_QTY_INOUT, strAddress, nQtyInOuts))
         {
             throw runtime_error("TSNH: Can't read number of in-outs.");
         }
@@ -1458,7 +1459,7 @@ Value getmovementspg(const Array &params, bool fHelp)
     CTxDB txdb;
 
     int nQty = 0;
-    txdb.ReadMovementQty(nQty);
+    txdb.Explore().ReadMovementQty(nQty);
 
     // The index already applies MOVEMENT_FLOOR; this is an ADDITIONAL cutoff
     // for this query only. Each record carries the value that qualified it,
@@ -1483,7 +1484,7 @@ Value getmovementspg(const Array &params, bool fHelp)
     for (int n = 1; n <= nQty; ++n)
     {
         ExploreMovement move;
-        if (!txdb.ReadMovement(n, move))
+        if (!txdb.Explore().ReadMovement(n, move))
         {
             continue;
         }
@@ -1596,7 +1597,7 @@ void GetRichList(int nStart, int nMax, bool fTies, Object& objRet)
         {
             int64_t nBalance = (*it).first;
             set<string> setBalances;
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalance, setBalances))
+            if (!txdb.Explore().ReadAddrSet(ADDR_SET_BAL, nBalance, setBalances))
             {
                 throw runtime_error(
                         strprintf("TSNH: unable to read balance set %s",

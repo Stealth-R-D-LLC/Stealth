@@ -7,6 +7,7 @@
 #include "alert.h"
 #include "checkpoints.h"
 #include "txdb-leveldb.h"
+#include "exploredb-leveldb.h"
 #include "net.h"
 #include "init.h"
 #include "key.h"
@@ -4041,7 +4042,9 @@ bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex)
         SyncWithWallets(tx, this, false, false);
     }
 
-    if (fWithExploreAPI)
+    // The explore index is opened in Step 9 of AppInit2(); blocks
+    // disconnected before then (Step 7) are caught up there.
+    if (fWithExploreAPI && CExploreDB::IsOpen())
     {
         ExploreDisconnectBlock(txdb, this);
     }
@@ -4334,7 +4337,8 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockMemIndex* pmemIndex,
     }
 
 
-    if (fWithExploreAPI)
+    // see DisconnectBlock()
+    if (fWithExploreAPI && CExploreDB::IsOpen())
     {
         ExploreConnectBlock(txdb, this);
     }

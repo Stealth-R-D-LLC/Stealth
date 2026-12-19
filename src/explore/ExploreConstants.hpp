@@ -19,14 +19,16 @@ typedef std::map<int64_t, unsigned int,
 // explore index version
 //
 // The explore records are derived entirely from the chain, so when their
-// layout or the rules that produce them change, the old records are erased
-// and rebuilt on the next start (as if -reindexexplore were given). An index
-// with no version record predates versioning and counts as version 1.
+// layout or the rules that produce them change, the explore database
+// (<datadir>/exploredb) is wiped and rebuilt on the next start (as if
+// -reindexexplore were given). So is an explore database with no version.
 //
 // v2: coinstakes and qPoS claims that pay their owner's coins back are
 //     recorded as a stake reward rather than as money flow (ADDR_TX_REWARD),
 //     and the movement index was added
 //     (MOVEMENT_QTY / MOVEMENT_SEQ).
+//     Since v3.4.2.0 the records live in their own database, exploredb,
+//     rather than in the txleveldb.
 static const int EXPLORE_DB_VERSION = 2;
 
 
@@ -154,6 +156,10 @@ const exploreKey_t MOVEMENT_SEQ(EXPLORE_KEY, MOVEMENT_SEQ_LABEL);
 // Explore index version (see EXPLORE_DB_VERSION)
 const std::string EXPLORE_VERSION_LABEL = "EV";
 const exploreKey_t EXPLORE_VERSION(EXPLORE_KEY, EXPLORE_VERSION_LABEL);
+
+// Last block indexed: (hash, height)
+const std::string EXPLORE_BEST_LABEL = "EB";
+const exploreKey_t EXPLORE_BEST(EXPLORE_KEY, EXPLORE_BEST_LABEL);
 
 // Tx Info
 const std::string EXPLORE_TX_LABEL = "ETX";
