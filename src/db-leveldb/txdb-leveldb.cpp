@@ -1220,55 +1220,75 @@ bool CTxDB::LoadBlockIndex()
         printf("LoadBlockIndex(): need to replay full chain to add chain "
                "trusts to block indices\n");
     }
-    else if (!Exists(string("bestRegistryHeight")))
+    else
     {
-        printf("LoadBlockIndex(): can't find best snapshot height,\n"
-               "   will replay full block chain\n");
-    }
-    else if (!Read(string("bestRegistryHeight"), nSnapshotHeight))
-    {
-        printf("LoadBlockIndex(): can't read best snapshot height,\n"
-               "   will replay full block chain");
-        nSnapshotHeight = -1;
-    }
-    else if (nSnapshotHeight >= pindexBest->nHeight)
-    {
-        // Although unexpected, this situation is not impossible. It could
-        // result from a reorganization. The backtrack is not expected to be
-        // deep, but we'll go all the way back to START_PURCHASE if needed
-        // (where the registry is null). This worst case falls through
-        // and is essentially equivalent to replaying from genesis.
-        printf("LoadBlockIndex(): UNEXPECTED best snapshot is higher than\n"
-               "    best chain, backtracking...\n");
+        // Start from the newest snapshot that belongs to the main chain.
+        // Snapshots are keyed by height alone, and bestRegistryHeight is
+        // only the height last written, which older versions let a temp
+        // registry on a side branch overwrite (with the side branch's state)
+        // after the main chain had moved on. The replay also erases the
+        // snapshot it starts from once that is no longer recent. So treat
+        // bestRegistryHeight as a hint only, and search down from the tip
+        // for a snapshot whose block is in the main chain.
         static const int START_PURCHASE = fTestNet
                                               ? chainParams.START_PURCHASE_T
                                               : chainParams.START_PURCHASE_M;
-        nSnapshotHeight = (nSnapshotHeight / BLOCKS_PER_SNAPSHOT - 1) *
-                          BLOCKS_PER_SNAPSHOT;
-        bool fFoundSnapshot = false;
-        while (nSnapshotHeight > START_PURCHASE)
+        static const int nPerSnap = (int)BLOCKS_PER_SNAPSHOT;
+        static const int nRecent = (int)(RECENT_SNAPSHOTS *
+                                         BLOCKS_PER_SNAPSHOT);
+        static const int nPerSparse = (int)(PERMANENT_SNAPSHOT_RATIO *
+                                            BLOCKS_PER_SNAPSHOT);
+        int nBestRegistryHeight = -1;
+        if (!Read(string("bestRegistryHeight"), nBestRegistryHeight))
         {
-            if ((nSnapshotHeight < pindexBest->nHeight) &&
-                Exists(make_pair(string("registrySnapshot"), nSnapshotHeight)))
+            nBestRegistryHeight = -1;
+        }
+        // The replay needs at least one block after the snapshot and
+        // before the best block.
+        int nTop = pindexBest->nHeight - 2;
+        int nHeight = nTop - (nTop % nPerSnap);
+        while (nHeight > START_PURCHASE)
+        {
+            if (Exists(make_pair(string("registrySnapshot"), nHeight)))
             {
-                if (ReadRegistrySnapshot(nSnapshotHeight, *pregistryMain))
+                if (ReadRegistrySnapshot(nHeight, *pregistryMain))
                 {
-                    fFoundSnapshot = true;
+                    uint256 hashSnap = pregistryMain->GetBlockHash();
+                    CMapBlockIndex::const_iterator mi =
+                                                 mapBlockIndex.find(hashSnap);
+                    if ((mi != mapBlockIndex.end()) &&
+                        mi->second->IsInMainChain())
+                    {
+                        nSnapshotHeight = nHeight;
+                        break;
+                    }
+                    printf("LoadBlockIndex(): registry snapshot at %d is "
+                           "not on the main chain, skipping it\n   %s\n",
+                           nHeight, hashSnap.ToString().c_str());
                 }
-                break;
             }
-            nSnapshotHeight -= BLOCKS_PER_SNAPSHOT;
+            if ((nTop - nHeight) < nRecent)
+            {
+                nHeight -= nPerSnap;
+            }
+            else
+            {
+                // older snapshots are kept only on the sparse grid
+                nHeight = ((nHeight - 1) / nPerSparse) * nPerSparse;
+            }
         }
-        if (!fFoundSnapshot)
+        if (nSnapshotHeight < 0)
         {
-            nSnapshotHeight = -1;
+            pregistryMain->SetNull();
+            printf("LoadBlockIndex(): no usable registry snapshot,\n"
+                   "   will replay full block chain\n");
         }
-    }
-    else if (!ReadRegistrySnapshot(nSnapshotHeight, *pregistryMain))
-    {
-        printf("LoadBlockIndex(): can't read best registry snapshot,\n"
-               "   will replay full block chain");
-        nSnapshotHeight = -1;
+        else if (nSnapshotHeight != nBestRegistryHeight)
+        {
+            printf("LoadBlockIndex(): best snapshot height is %d, "
+                   "using main chain snapshot at %d\n",
+                   nBestRegistryHeight, nSnapshotHeight);
+        }
     }
 
     int nHeightStop = pindexBest->nHeight - 1;
