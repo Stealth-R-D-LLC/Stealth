@@ -123,6 +123,11 @@ string(REPLACE "-DNDEBUG" "" CMAKE_C_FLAGS_RELEASE
 
 add_definitions(-DBOOST_SPIRIT_THREADSAFE)
 
+# Route Boost assertions through our own handler (boost::assertion_failed in
+# src/util/util.cpp) so they are recorded in debug.log with thread and
+# backtrace, instead of assert()'s one line to a stderr that is usually gone.
+add_definitions(-DBOOST_ENABLE_ASSERT_HANDLER)
+
 set(CMAKE_CXX_FLAGS,
         "${CMAKE_CXX_FLAGS} -pthread -std=c++14")
 set(CMAKE_CXX_FLAGS_RELEASE,

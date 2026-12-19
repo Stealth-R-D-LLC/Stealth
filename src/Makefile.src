@@ -288,6 +288,11 @@ client/version.cpp: obj/build.h
 
 DEFS += -DHAVE_BUILD_INFO
 
+# Route Boost assertions through our own handler (boost::assertion_failed in
+# util/util.cpp) so they are recorded in debug.log with thread and backtrace,
+# instead of assert()'s one line to a stderr that is usually long gone.
+DEFS += -DBOOST_ENABLE_ASSERT_HANDLER
+
 include tor/tor-include.mk
 
 obj/%.o: %.c
