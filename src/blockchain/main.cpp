@@ -8077,10 +8077,16 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             if (!pfrom->PushInventory(
                     CInv(MSG_BLOCK, pmemIndex->GetBlockHash())))
             {
-                printf("couldn't push inventory %d to %s: stopping\n    %s\n",
-                       diskIndex.nHeight,
-                       pfrom->addrName.c_str(),
-                       pmemIndex->GetBlockHash().ToString().c_str());
+                // Usually the peer already has this inventory, e.g. a peer
+                // stuck on a fork asking for the same blocks over and over.
+                if (fDebugNet)
+                {
+                    printf("couldn't push inventory %d to %s: stopping\n"
+                           "    %s\n",
+                           diskIndex.nHeight,
+                           pfrom->addrName.c_str(),
+                           pmemIndex->GetBlockHash().ToString().c_str());
+                }
                 // When this block is requested, we'll send an inv that'll make them
                 // getblocks the next batch of inventory.
                 pfrom->hashContinue = pmemIndex->GetBlockHash();
