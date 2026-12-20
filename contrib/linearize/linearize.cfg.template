@@ -30,17 +30,16 @@ input=/home/user/.StealthCoin
 
 # mainnet: 1aaa07c5805c4ea8aee33c9f16a057215bc06d59f94fc12132c6135ed2d9712a
 # testnet: 3dd6302f58a524d7c0bf7a8ee945cab05e2367bed482193eddecbb2a4c3bc634
-# if specified, this hash must be contained in the haslist (linearize-data.py)
-# overridden by commaind line option --chain_id HASH (-C HASH)
+# if specified, this hash must be contained in the hashlist (linearize-data.py)
+# a partial hashlist (min_height > 0) needs a hash from its own range
+# overridden by command line option --chain_id HASH (-c HASH)
 chain_id=1aaa07c5805c4ea8aee33c9f16a057215bc06d59f94fc12132c6135ed2d9712a
 
+# overridden by command line option --output_file FILE (-o FILE)
 output_file=bootstrap.dat
 
 # overridden by command line option --hashlist FILE (-H FILE)
 hashlist=hashlist.txt
-
-# 1 new blk####.dat every 4 years
-split_year=4
 
 
 # debugging settings

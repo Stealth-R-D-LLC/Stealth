@@ -225,6 +225,7 @@ OBJS= \
     obj/pbkdf2.o \
     obj/stealthaddress.o \
     obj/txdb-leveldb.o \
+    obj/exploredb-leveldb.o \
     obj/stealthtext.o \
     obj/uisqrt.o \
     obj/valtype.o \

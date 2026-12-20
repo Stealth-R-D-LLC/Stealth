@@ -41,18 +41,18 @@ class BitcoinRPC:
 
     resp = self.conn.getresponse()
     if resp is None:
-      print("JSON-RPC: no response")
+      print("JSON-RPC: no response", file=sys.stderr)
       return None
 
     body = resp.read()
     resp_obj = json.loads(body.decode('utf-8'))
     if resp_obj is None:
-      print("JSON-RPC: cannot JSON-decode body")
+      print("JSON-RPC: cannot JSON-decode body", file=sys.stderr)
       return None
     if 'error' in resp_obj and resp_obj['error'] != None:
       return resp_obj['error']
     if 'result' not in resp_obj:
-      print("JSON-RPC: no result in object")
+      print("JSON-RPC: no result in object", file=sys.stderr)
       return None
 
     return resp_obj['result']
@@ -76,6 +76,10 @@ def get_block_hashes(settings):
         if not settings.get('quiet'):
             print("Wrote %d of %d hashes." % (i, total), file=sys.stderr)
     hash_ = rpc.getblockhash9(height)
+    # stdout is the hash list, so never let an error land in it
+    if not (isinstance(hash_, str) and re.fullmatch(r'[0-9a-f]{64}', hash_)):
+      print("getblockhash9(%d) failed: %r" % (height, hash_), file=sys.stderr)
+      sys.exit(1)
     print(hash_)
 
 if __name__ == '__main__':
@@ -118,10 +122,10 @@ if __name__ == '__main__':
   if args.max_height is not None:
     settings['max_height'] = args.max_height
   if 'max_height' not in settings:
-    print("Missing max_height")
+    print("Missing max_height", file=sys.stderr)
     sys.exit(1)
   if 'rpcuser' not in settings or 'rpcpassword' not in settings:
-    print("Missing username and/or password in cfg file")
+    print("Missing username and/or password in cfg file", file=sys.stderr)
     sys.exit(1)
 
   settings['port'] = int(settings['port'])

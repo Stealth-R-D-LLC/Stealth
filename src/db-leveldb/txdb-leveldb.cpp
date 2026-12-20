@@ -16,11 +16,11 @@
 #include "kernel.h"
 #include "checkpoints.h"
 #include "txdb-leveldb.h"
+#include "exploredb-leveldb.h"
 #include "util.h"
 #include "main.h"
 
 #include "explore.hpp"
-#include "ExploreMovement.hpp"
 
 
 using namespace std;
@@ -390,6 +390,7 @@ CTxDB::CTxDB(const char* pszMode)
 {
     assert(pszMode);
     activeBatch = NULL;
+    pexploredb = NULL;
     fReadOnly = (!strchr(pszMode, '+') && !strchr(pszMode, 'w'));
 
     if (txdb) {
@@ -485,13 +486,39 @@ void CTxDB::Close()
     activeBatch = NULL;
 }
 
+CTxDB::~CTxDB()
+{
+    delete activeBatch;
+    delete pexploredb;
+}
+
+CExploreDB& CTxDB::Explore()
+{
+    if (!pexploredb)
+    {
+        pexploredb = new CExploreDB();
+        if (activeBatch)
+        {
+            pexploredb->TxnBegin();
+        }
+    }
+    return *pexploredb;
+}
+
 bool CTxDB::TxnBegin()
 {
     assert(!activeBatch);
     activeBatch = new leveldb::WriteBatch();
+    if (pexploredb && !pexploredb->InTxn())
+    {
+        pexploredb->TxnBegin();
+    }
     return true;
 }
 
+// The txleveldb commits first. If the explore commit then fails, or the
+// process dies between the two, the explore index is left one transaction
+// behind the chain; Step 9 of AppInit2() catches it up on the next start.
 bool CTxDB::TxnCommit()
 {
     assert(activeBatch);
@@ -500,7 +527,30 @@ bool CTxDB::TxnCommit()
     activeBatch = NULL;
     if (!status.ok()) {
         printf("LevelDB batch commit failure: %s\n", status.ToString().c_str());
+        if (pexploredb)
+        {
+            pexploredb->TxnAbort();
+        }
         return false;
+    }
+    if (pexploredb && pexploredb->InTxn())
+    {
+        if (!pexploredb->TxnCommit())
+        {
+            printf("CTxDB::TxnCommit(): explore commit failed, the explore "
+                   "index will be caught up at the next start\n");
+        }
+    }
+    return true;
+}
+
+bool CTxDB::TxnAbort()
+{
+    delete activeBatch;
+    activeBatch = NULL;
+    if (pexploredb)
+    {
+        pexploredb->TxnAbort();
     }
     return true;
 }
@@ -637,196 +687,47 @@ bool CTxDB::EraseStartsWith(const string& strSentinel,
     return true;
 }
 
-bool CTxDB::WriteExploreSentinel(int value)
-{
-    return Write(EXPLORE_SENTINEL, value);
-}
-
-/*  AddrQty
- *  Parameters - t:type, addr:address, qty:quantity
+/*  Legacy explore records
+ *  Before v3.4.2.0 the explore records shared the txleveldb, all under the
+ *  EXPLORE_KEY prefix, which starts with the sentinel (written with the
+ *  genesis block) and ends with the explore version record.
  */
-bool CTxDB::ReadAddrQty(const exploreKey_t& t, const string& addr, int& qtyRet)
+bool CTxDB::HasLegacyExploreRecords()
 {
-    qtyRet = 0;
-    ss_key_t key = make_pair(t, addr);
-    return ReadRecord(key, qtyRet);
-}
-bool CTxDB::WriteAddrQty(const exploreKey_t& t, const string& addr, const int& qty)
-{
-    return Write(make_pair(t, addr), qty);
+    return IsViable(EXPLORE_SENTINEL) || IsViable(EXPLORE_VERSION);
 }
 
-/*  AddrTx
- *  Parameters - t:type, addr:address, qty:quantity,
-                 value:input_info|output_info|inout
- */
-bool CTxDB::RemoveAddrTx(const exploreKey_t& t, const string& addr, const int& qty)
+bool CTxDB::EraseLegacyExploreRecords()
 {
-    pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-    return RemoveRecord(key);
+    string strSentinel = DBKeyToString(EXPLORE_SENTINEL);
+    // EraseStartsWith() starts just past the sentinel and leaves it
+    if (!IsViable(EXPLORE_SENTINEL) && !Write(EXPLORE_SENTINEL, 0))
+    {
+        return error("EraseLegacyExploreRecords(): can't write the sentinel");
+    }
+    if (!EraseStartsWith(strSentinel, EXPLORE_KEY, false))
+    {
+        return false;
+    }
+    if (fRequestShutdown)
+    {
+        // the sentinel stays, so the rest is erased at the next start
+        return true;
+    }
+    if (!Erase(EXPLORE_SENTINEL))
+    {
+        return error("EraseLegacyExploreRecords(): can't erase the sentinel");
+    }
+    // reclaim the space now rather than whenever leveldb gets to it
+    printf("Compacting the transaction index...\n");
+    string strEnd = EXPLORE_KEY;
+    strEnd[strEnd.size() - 1] += 1;
+    string strLimit = DBKeyToString(strEnd);
+    leveldb::Slice sliceStart(strSentinel);
+    leveldb::Slice sliceLimit(strLimit);
+    pdb->CompactRange(&sliceStart, &sliceLimit);
+    return true;
 }
-bool CTxDB::AddrTxIsViable(const exploreKey_t& t, const string& addr, const int& qty)
-{
-    pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-    return IsViable(key);
-}
-
-/*  AddrList
- *  Parameters - t:type, addr:address, qty:quantity, value:inout_list
- */
-bool CTxDB::RemoveAddrList(const exploreKey_t& t, const string& addr, const int& qty)
-{
-    pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-    return RemoveRecord(key);
-}
-bool CTxDB::AddrListIsViable(const exploreKey_t& t, const string& addr, const int& qty)
-{
-    pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-    return IsViable(key);
-}
-
-
-/*  AddrLookup
- *  Parameters - t:type, addr:address,
- *               txid:TxID, n:vout|vin, qty:quantity
- */
-bool CTxDB::ReadAddrLookup(const exploreKey_t& t, const string& addr,
-                           const uint256& txid, const int& n,
-                           int& qtyRet)
-{
-   qtyRet = -1;
-   lookup_key_t key = make_pair(make_pair(t, addr), make_pair(txid, n));
-   return ReadRecord(key, qtyRet);
-}
-bool CTxDB::WriteAddrLookup(const exploreKey_t& t, const string& addr,
-                            const uint256& txid, const int& n,
-                            const int& qty)
-{
-   lookup_key_t key = make_pair(make_pair(t, addr), make_pair(txid, n));
-   return Write(key, qty);
-}
-bool CTxDB::RemoveAddrLookup(const exploreKey_t& t, const string& addr,
-                             const uint256& txid, const int& n)
-{
-   lookup_key_t key = make_pair(make_pair(t, addr), make_pair(txid, n));
-   return RemoveRecord(key);
-}
-bool CTxDB::AddrLookupIsViable(const exploreKey_t& t, const string& addr,
-                               const uint256& txid, const int& n)
-{
-   lookup_key_t key = make_pair(make_pair(t, addr), make_pair(txid, n));
-   return IsViable(key);
-}
-
-
-/*  AddrValue
- *  Parameters - t:type, addr:address, v:value
- */
-bool CTxDB::ReadAddrValue(const exploreKey_t& t, const string& addr,
-                          int64_t& vRet)
-{
-    vRet = 0;
-    ss_key_t key = make_pair(t, addr);
-    return ReadRecord(key, vRet);
-}
-bool CTxDB::WriteAddrValue(const exploreKey_t& t, const string& addr,
-                           const int64_t& v)
-{
-    ss_key_t key = make_pair(t, addr);
-    return Write(key, v);
-}
-bool CTxDB::AddrValueIsViable(const exploreKey_t& t, const std::string& addr)
-{
-    ss_key_t key = make_pair(t, addr);
-    return IsViable(key);
-}
-
-/*  AddrSet
- *  Parameters - t:type, addr:address, b:balance, s:addresses
- */
-bool CTxDB::ReadAddrSet(const exploreKey_t& t, const int64_t b, set<string>& sRet)
-{
-    sRet.clear();
-    pair<exploreKey_t, int64_t> key = make_pair(t, b);
-    return ReadRecord(key, sRet);
-}
-bool CTxDB::WriteAddrSet(const exploreKey_t& t, const int64_t b, const set<string>& s)
-{
-    pair<exploreKey_t, int64_t> key = make_pair(t, b);
-    return Write(key, s);
-}
-bool CTxDB::RemoveAddrSet(const exploreKey_t& t, const int64_t b)
-{
-    pair<exploreKey_t, int64_t> key = make_pair(t, b);
-    return RemoveRecord(key);
-}
-
-/*  ExploreTx
- *  Parameters - txid:TxID, extx:ExploreTx
- */
-bool CTxDB::ReadExploreTx(const uint256& txid, ExploreTx& extxRet)
-{
-   extxRet.SetNull();
-   pair<exploreKey_t, uint256> key = make_pair(EXPLORE_TX, txid);
-   return ReadRecord(key, extxRet);
-}
-bool CTxDB::WriteExploreTx(const uint256& txid, const ExploreTx& extx)
-{
-   pair<exploreKey_t, uint256> key = make_pair(EXPLORE_TX, txid);
-   return Write(key, extx);
-}
-bool CTxDB::RemoveExploreTx(const uint256& txid)
-{
-    pair<exploreKey_t, uint256> key = make_pair(EXPLORE_TX, txid);
-    return RemoveRecord(key);
-}
-
-/*  Movement index
- *  The counter is a single record; entries are keyed by sequence number.
- */
-bool CTxDB::ReadMovementQty(int& qtyRet)
-{
-    qtyRet = 0;
-    // absent simply means nothing has been indexed yet
-    return ReadRecord(MOVEMENT_QTY, qtyRet);
-}
-bool CTxDB::WriteMovementQty(const int& qty)
-{
-    return Write(MOVEMENT_QTY, qty);
-}
-bool CTxDB::ReadMovement(const int& n, ExploreMovement& moveRet)
-{
-    moveRet.SetNull();
-    pair<exploreKey_t, int> key = make_pair(MOVEMENT_SEQ, n);
-    return Read(key, moveRet);
-}
-bool CTxDB::WriteMovement(const int& n, const ExploreMovement& move)
-{
-    pair<exploreKey_t, int> key = make_pair(MOVEMENT_SEQ, n);
-    return Write(key, move);
-}
-bool CTxDB::RemoveMovement(const int& n)
-{
-    pair<exploreKey_t, int> key = make_pair(MOVEMENT_SEQ, n);
-    return RemoveRecord(key);
-}
-
-/*  Explore index version
- */
-bool CTxDB::ReadExploreVersion(int& nVersionRet)
-{
-    nVersionRet = 1;
-    return ReadRecord(EXPLORE_VERSION, nVersionRet);
-}
-bool CTxDB::WriteExploreVersion(int nVersion)
-{
-    return Write(EXPLORE_VERSION, nVersion);
-}
-bool CTxDB::HasExploreSentinel()
-{
-    return IsViable(EXPLORE_SENTINEL);
-}
-
 
 bool CTxDB::ReadTxIndex(uint256 hash, CTxIndex& txindex)
 {
@@ -1098,73 +999,6 @@ bool CTxDB::LoadBlockIndex()
 
     assert (nCountInventoried == nCountLoaded);
 
-    // Re-indexing Explore
-    if (fWithExploreAPI && !GetBoolArg("-reindexexplore", false))
-    {
-        printf("==\n== Loading Explore API Data\n==\n");
-        printf("Loading balance address sets...\n");
-
-        // The mapAddressBalances is an in-memory structure that maps balances
-        // to the number of addresses (accounts) with that balance.
-        // It is useful for iterating over the rich list by account value.
-        leveldb::Iterator *iter = pdb->NewIterator(leveldb::ReadOptions());
-        // Seek to start key.
-        CDataStream ssStartKey(SER_DISK, CLIENT_VERSION);
-        ssStartKey << make_pair(ADDR_SET_BAL, 0);
-        iter->Seek(ssStartKey.str());
-        int nCountSets = 0;
-        // Now read each entry.
-        while (iter->Valid())
-        {
-            if ((nCountSets > 0) && ((nCountSets % 1000) == 0))
-            {
-                printf("Loaded %d balance address sets\n", nCountSets);
-            }
-            ++nCountSets;
-            // Unpack keys and values.
-            CDataStream ssKey(SER_DISK, CLIENT_VERSION);
-            ssKey.write(iter->key().data(), iter->key().size());
-            CDataStream ssValue(SER_DISK, CLIENT_VERSION);
-            ssValue.write(iter->value().data(), iter->value().size());
-            if (fRequestShutdown)
-            {
-                break;
-            }
-            // Did we reach the end of the address sets?
-            string strDBLabel;
-            ssKey >> strDBLabel;
-            if (strDBLabel != EXPLORE_KEY)
-            {
-                break;
-            }
-            string strTypeLabel;
-            ssKey >> strTypeLabel;
-            if (strTypeLabel != ADDR_SET_BAL_LABEL)
-            {
-                break;
-            }
-            int64_t nBalance;
-            ssKey >> nBalance;
-            set<string> setAddr;
-            ssValue >> setAddr;
-            unsigned int sizeSetAddr = setAddr.size();
-            if (fDebugExplore)
-            {
-                printf("==== loaded set of %lu with balance of %" PRId64 "\n",
-                       (unsigned long)sizeSetAddr, nBalance);
-            }
-            mapAddressBalances[nBalance] = sizeSetAddr;
-            iter->Next();
-        }
-
-        delete iter;
-
-        if (fRequestShutdown)
-        {
-            return true;
-        }
-    }
-
     // Populate hashBestChain, pindexBest, pmemIndexBest, nBestHeight
     if (!ReadHashBestChain(hashBestChain))
     {
@@ -1220,55 +1054,75 @@ bool CTxDB::LoadBlockIndex()
         printf("LoadBlockIndex(): need to replay full chain to add chain "
                "trusts to block indices\n");
     }
-    else if (!Exists(string("bestRegistryHeight")))
+    else
     {
-        printf("LoadBlockIndex(): can't find best snapshot height,\n"
-               "   will replay full block chain\n");
-    }
-    else if (!Read(string("bestRegistryHeight"), nSnapshotHeight))
-    {
-        printf("LoadBlockIndex(): can't read best snapshot height,\n"
-               "   will replay full block chain");
-        nSnapshotHeight = -1;
-    }
-    else if (nSnapshotHeight >= pindexBest->nHeight)
-    {
-        // Although unexpected, this situation is not impossible. It could
-        // result from a reorganization. The backtrack is not expected to be
-        // deep, but we'll go all the way back to START_PURCHASE if needed
-        // (where the registry is null). This worst case falls through
-        // and is essentially equivalent to replaying from genesis.
-        printf("LoadBlockIndex(): UNEXPECTED best snapshot is higher than\n"
-               "    best chain, backtracking...\n");
+        // Start from the newest snapshot that belongs to the main chain.
+        // Snapshots are keyed by height alone, and bestRegistryHeight is
+        // only the height last written, which older versions let a temp
+        // registry on a side branch overwrite (with the side branch's state)
+        // after the main chain had moved on. The replay also erases the
+        // snapshot it starts from once that is no longer recent. So treat
+        // bestRegistryHeight as a hint only, and search down from the tip
+        // for a snapshot whose block is in the main chain.
         static const int START_PURCHASE = fTestNet
                                               ? chainParams.START_PURCHASE_T
                                               : chainParams.START_PURCHASE_M;
-        nSnapshotHeight = (nSnapshotHeight / BLOCKS_PER_SNAPSHOT - 1) *
-                          BLOCKS_PER_SNAPSHOT;
-        bool fFoundSnapshot = false;
-        while (nSnapshotHeight > START_PURCHASE)
+        static const int nPerSnap = (int)BLOCKS_PER_SNAPSHOT;
+        static const int nRecent = (int)(RECENT_SNAPSHOTS *
+                                         BLOCKS_PER_SNAPSHOT);
+        static const int nPerSparse = (int)(PERMANENT_SNAPSHOT_RATIO *
+                                            BLOCKS_PER_SNAPSHOT);
+        int nBestRegistryHeight = -1;
+        if (!Read(string("bestRegistryHeight"), nBestRegistryHeight))
         {
-            if ((nSnapshotHeight < pindexBest->nHeight) &&
-                Exists(make_pair(string("registrySnapshot"), nSnapshotHeight)))
+            nBestRegistryHeight = -1;
+        }
+        // The replay needs at least one block after the snapshot and
+        // before the best block.
+        int nTop = pindexBest->nHeight - 2;
+        int nHeight = nTop - (nTop % nPerSnap);
+        while (nHeight > START_PURCHASE)
+        {
+            if (Exists(make_pair(string("registrySnapshot"), nHeight)))
             {
-                if (ReadRegistrySnapshot(nSnapshotHeight, *pregistryMain))
+                if (ReadRegistrySnapshot(nHeight, *pregistryMain))
                 {
-                    fFoundSnapshot = true;
+                    uint256 hashSnap = pregistryMain->GetBlockHash();
+                    CMapBlockIndex::const_iterator mi =
+                                                 mapBlockIndex.find(hashSnap);
+                    if ((mi != mapBlockIndex.end()) &&
+                        mi->second->IsInMainChain())
+                    {
+                        nSnapshotHeight = nHeight;
+                        break;
+                    }
+                    printf("LoadBlockIndex(): registry snapshot at %d is "
+                           "not on the main chain, skipping it\n   %s\n",
+                           nHeight, hashSnap.ToString().c_str());
                 }
-                break;
             }
-            nSnapshotHeight -= BLOCKS_PER_SNAPSHOT;
+            if ((nTop - nHeight) < nRecent)
+            {
+                nHeight -= nPerSnap;
+            }
+            else
+            {
+                // older snapshots are kept only on the sparse grid
+                nHeight = ((nHeight - 1) / nPerSparse) * nPerSparse;
+            }
         }
-        if (!fFoundSnapshot)
+        if (nSnapshotHeight < 0)
         {
-            nSnapshotHeight = -1;
+            pregistryMain->SetNull();
+            printf("LoadBlockIndex(): no usable registry snapshot,\n"
+                   "   will replay full block chain\n");
         }
-    }
-    else if (!ReadRegistrySnapshot(nSnapshotHeight, *pregistryMain))
-    {
-        printf("LoadBlockIndex(): can't read best registry snapshot,\n"
-               "   will replay full block chain");
-        nSnapshotHeight = -1;
+        else if (nSnapshotHeight != nBestRegistryHeight)
+        {
+            printf("LoadBlockIndex(): best snapshot height is %d, "
+                   "using main chain snapshot at %d\n",
+                   nBestRegistryHeight, nSnapshotHeight);
+        }
     }
 
     int nHeightStop = pindexBest->nHeight - 1;
@@ -1480,7 +1334,9 @@ bool CTxDB::LoadBlockIndex()
     if (pindexBest->nHeight == nReplayHeight)
     {
         // Replay loop will cycle at least once, for the genesis block
-        if (pindexBest != pindexGenesisBlock)
+        // pindexBest and pindexGenesisBlock are separate copies,
+        // so compare their hashes, not the pointers
+        if (pindexBest->GetBlockHash() != pindexGenesisBlock->GetBlockHash())
         {
             return error("CTxDB::LoadBlockIndex(): TSNH not genesis:\n"
                             "  %s", pindexBest->GetBlockHash().ToString().c_str());

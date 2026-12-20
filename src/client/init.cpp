@@ -3,6 +3,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include "txdb-leveldb.h"
+#include "exploredb-leveldb.h"
 #include "walletdb.h"
 #include "bitcoinrpc.h"
 #include "net.h"
@@ -85,6 +86,8 @@ void Shutdown(void* parg)
         nTransactionsUpdated++;
         bitdb.Flush(false);
         StopNode();
+        // Stop Tor before exit() tears down OpenSSL under its thread.
+        shutdown_tor();
         bitdb.Flush(true);
         boost::filesystem::remove(GetPidFile());
         UnregisterWallet(pwalletMain);
@@ -424,6 +427,10 @@ bool AppInit2()
     {
         fprintf(stderr, "Failed to set SIGHUP.\n");
     }
+    // A write to a closed socket should fail, not kill the process. The
+    // built-in Tor used to ignore SIGPIPE for us, but it no longer installs
+    // process signal handlers (see run_tor()).
+    signal(SIGPIPE, SIG_IGN);
 #endif
 
     // ********************************************************* Step 2: parameter interactions
@@ -1178,42 +1185,29 @@ bool AppInit2()
 
     // ********************************************************* Step 9: import blocks
 
-    // An explore index built by older rules is rebuilt, as if -reindexexplore
-    // had been given (see EXPLORE_DB_VERSION). The current version is written
-    // only once a rebuild completes, so one that is interrupted is simply
-    // started again on the next launch.
-    if (fWithExploreAPI && !GetBoolArg("-reindexexplore", false))
+    // Versions before v3.4.2.0 kept the explore records in the txleveldb.
+    // They now live in exploredb, so any left there are dead weight.
     {
         CTxDB txdb;
-        int nExploreVersion = 1;
-        txdb.ReadExploreVersion(nExploreVersion);
-        if (nExploreVersion < EXPLORE_DB_VERSION)
+        if (txdb.HasLegacyExploreRecords())
         {
-            if (!txdb.HasExploreSentinel() && (nBestHeight < 1))
+            uiInterface.InitMessage(_("Removing old Explore API records "
+                                      "from the transaction index."));
+            printf("Removing old Explore API records from the transaction "
+                   "index (they now live in exploredb).\n");
+            nStart = GetTimeMillis();
+            if (!txdb.EraseLegacyExploreRecords())
             {
-                // nothing indexed yet: it will be built by the current rules
-                txdb.WriteExploreVersion(EXPLORE_DB_VERSION);
+                printf("AppInit2(): could not remove all of the old "
+                       "Explore API records, will try again next start\n");
             }
-            else
-            {
-                printf("Explore API index is version %d, current is %d: "
-                       "rebuilding it.\n",
-                       nExploreVersion, EXPLORE_DB_VERSION);
-                SoftSetBoolArg("-reindexexplore", true);
-            }
+            printf(" old explore records %15" PRId64 "ms\n",
+                   GetTimeMillis() - nStart);
         }
     }
-
-    fReindexExplore = (GetBoolArg("-reindexexplore", false) && fWithExploreAPI);
-    if (fReindexExplore)
+    if (fRequestShutdown)
     {
-        uiInterface.InitMessage(_("Clearing existing Explore API records for reindex."));
-        printf("Clearing existing Explore API records for reindex.\n");
-        string strSentinel = DBKeyToString(EXPLORE_SENTINEL);
-        CTxDB txdb;
-        txdb.EraseStartsWith(strSentinel, EXPLORE_KEY, false);
-        // the in-memory rich list mirrors the records just erased
-        mapAddressBalances.clear();
+        return false;
     }
 
     if (mapArgs.count("-loadblock"))
@@ -1226,7 +1220,6 @@ bool AppInit2()
             if (file)
             {
                 LoadExternalBlockFile(file);
-                fReindexExplore = false;
             }
         }
     }
@@ -1242,7 +1235,6 @@ bool AppInit2()
             boost::filesystem::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
             LoadExternalBlockFile(file);
             RenameOver(pathBootstrap, pathBootstrapOld);
-            fReindexExplore = false;
             const CBlockLocator locator(pindexBest);
             BOOST_FOREACH(CWallet* pwallet, setpwalletRegistered)
             {
@@ -1251,46 +1243,135 @@ bool AppInit2()
         }
     }
 
-    if (fReindexExplore)
+    // Open the explore index (exploredb) and bring it up to the chain tip.
+    // It is wiped and rebuilt from genesis if -reindexexplore is given, if
+    // it was written under other rules (EXPLORE_DB_VERSION), or if its best
+    // block has left the main chain. Otherwise it is caught up from its best
+    // block, which also resumes a rebuild that was interrupted.
+    if (fWithExploreAPI)
     {
-        uiInterface.InitMessage(_("Reindexing for the Explore API."));
-        printf("Reindexing for the Explore API.\n");
-        CTxDB txdb;
-        CBlockMemIndex *pmemIndex = pmemIndexGenesisBlock;
-        int count = 0;
-        while (pmemIndex->pnext != NULL)
+        if (!CExploreDB::Open())
         {
-            if ((count == 1) || ((count > 0) && (count % 10000 == 0)))
+            return InitError(_("Error opening the Explore API database "
+                               "(exploredb). Remove that directory from the "
+                               "data directory and restart to rebuild it."));
+        }
+
+        CExploreDB exploredb;
+        bool fRebuild = false;
+        int nExploreVersion = 0;
+        uint256 hashExploreBest = 0;
+        int nExploreBestHeight = -1;
+        CBlockMemIndex* pmemIndexNext = pmemIndexGenesisBlock;
+
+        if (GetBoolArg("-reindexexplore", false))
+        {
+            printf("Rebuilding the Explore API index (-reindexexplore).\n");
+            fRebuild = true;
+        }
+        else if (!exploredb.ReadExploreVersion(nExploreVersion) ||
+                 (nExploreVersion != EXPLORE_DB_VERSION))
+        {
+            printf("Explore API index version is %d, current is %d: "
+                   "rebuilding it.\n",
+                   nExploreVersion, EXPLORE_DB_VERSION);
+            fRebuild = true;
+        }
+        else if (exploredb.ReadExploreBest(hashExploreBest,
+                                           nExploreBestHeight))
+        {
+            CMapBlockIndex::const_iterator mi =
+                                           mapBlockIndex.find(hashExploreBest);
+            if ((mi == mapBlockIndex.end()) ||
+                !mi->second->IsInMainChain())
             {
-                printf("Reindexed %d blocks for Explore API\n", count);
+                printf("Explore API index is at a block that is not in the "
+                       "main chain (%d: %s): rebuilding it.\n",
+                       nExploreBestHeight,
+                       hashExploreBest.ToString().c_str());
+                fRebuild = true;
             }
-            CBlock block;
-            block.ReadFromDisk(pmemIndex, true);
-            if (!ExploreConnectBlock(txdb, &block))
+            else
             {
-                Shutdown(NULL);
+                pmemIndexNext = mi->second->pnext;
             }
-            count += 1;
-            pmemIndex = pmemIndex->pnext;
         }
-        if (pmemIndex != pmemIndexBest)
+        // else: version stamped but no block indexed yet, start at genesis
+
+        if (fRebuild)
         {
-            printf("AppInit2(): Can't find forward path through best chain\n");
-            Shutdown(NULL);
+            uiInterface.InitMessage(_("Clearing the Explore API index."));
+            if (!CExploreDB::ClearAll())
+            {
+                return InitError(_("Error clearing the Explore API database "
+                                   "(exploredb)."));
+            }
+            exploredb = CExploreDB();
+            mapAddressBalances.clear();
+            if (!exploredb.WriteExploreVersion(EXPLORE_DB_VERSION))
+            {
+                return InitError(_("Error writing the Explore API database "
+                                   "(exploredb)."));
+            }
+            pmemIndexNext = pmemIndexGenesisBlock;
         }
-        CBlock blockBest;
-        blockBest.ReadFromDisk(pmemIndex, true);
-        if (!ExploreConnectBlock(txdb, &blockBest))
+        else
         {
-            Shutdown(NULL);
+            uiInterface.InitMessage(_("Loading the Explore API rich list."));
+            printf("Loading the Explore API rich list.\n");
+            if (!exploredb.LoadAddressBalances(mapAddressBalances))
+            {
+                return InitError(_("Error loading the Explore API rich list. "
+                                   "Restart with -reindexexplore to rebuild "
+                                   "the Explore API index."));
+            }
         }
-        // Only now is the index complete in the current format. Stamped
-        // last, so a rebuild cut short is redone on the next start.
-        if (!fRequestShutdown)
+
+        if (pmemIndexNext != NULL)
         {
-            txdb.WriteExploreVersion(EXPLORE_DB_VERSION);
+            int nFrom = GetMemIndexHeight("AppInit2", pmemIndexNext);
+            int nCount = nBestHeight - nFrom + 1;
+            uiInterface.InitMessage(_("Indexing blocks for the Explore API."));
+            printf("Indexing %d blocks for the Explore API, from %d to %d.\n",
+                   nCount, nFrom, nBestHeight);
+            nStart = GetTimeMillis();
+            // per-record debug output would swamp a rebuild
+            fReindexExplore = (nCount > 1000);
+            CTxDB txdb("r");
+            int count = 0;
+            CBlockMemIndex* pmemIndex = pmemIndexNext;
+            while ((pmemIndex != NULL) && !fRequestShutdown)
+            {
+                CBlock block;
+                if (!block.ReadFromDisk(pmemIndex, true))
+                {
+                    return InitError(_("Explore API index: can't read a "
+                                       "block from disk."));
+                }
+                if (!ExploreConnectBlock(txdb, &block))
+                {
+                    return InitError(_("Explore API index: failed to index "
+                                       "a block. Restart with -reindexexplore "
+                                       "to rebuild the Explore API index."));
+                }
+                count += 1;
+                if ((count % 10000) == 0)
+                {
+                    printf("Indexed %d of %d blocks for the Explore API\n",
+                           count, nCount);
+                }
+                pmemIndex = pmemIndex->pnext;
+            }
+            fReindexExplore = false;
+            printf("Indexed %d blocks for the Explore API %15" PRId64 "ms\n",
+                   count, GetTimeMillis() - nStart);
+            if (fRequestShutdown)
+            {
+                // each block is committed with the index's best block, so
+                // the next start carries on from here
+                return false;
+            }
         }
-        fReindexExplore = false;
     }
 
 

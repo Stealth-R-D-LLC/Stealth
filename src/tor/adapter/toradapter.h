@@ -23,6 +23,10 @@ extern "C"
     int check_interrupted();
     void set_initialized();
     void wait_initialized();
+    // Runs Tor in the calling thread until shutdown_tor() is called
+    // (replaces tor_main(), which can't be stopped from another thread).
+    int run_tor_main(int argc, char* argv[]);
+    // Asks Tor to exit and waits (up to 15 s) for run_tor_main() to return.
     void shutdown_tor();
 
 #ifdef __cplusplus

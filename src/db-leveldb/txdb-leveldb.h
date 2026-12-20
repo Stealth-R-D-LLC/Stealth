@@ -17,20 +17,7 @@
 #include <leveldb/db.h>
 #include <leveldb/write_batch.h>
 
-class ExploreTx;
-class ExploreMovement;
-
-///////////////////////////////////////////////////////////////////////////////
-// LevelDB Keys
-///////////////////////////////////////////////////////////////////////////////
-// generalized explore keys
-typedef pair<exploreKey_t, string> ss_key_t;
-// amount key (e.g. balances)
-typedef pair<ss_key_t, int64_t> amount_key_t;
-// in-out lookup key
-typedef pair<uint256, int> txidn_key_t;
-typedef pair<ss_key_t, txidn_key_t> lookup_key_t;
-///////////////////////////////////////////////////////////////////////////////
+class CExploreDB;
 
 
 template<typename K>
@@ -58,11 +45,16 @@ class CTxDB
 {
 public:
     CTxDB(const char* pszMode="r+");
-    ~CTxDB() {
-        // Note that this is not the same as Close() because it deletes only
-        // data scoped to this TxDB object.
-        delete activeBatch;
-    }
+    // Note that this is not the same as Close() because it deletes only
+    // data scoped to this TxDB object.
+    ~CTxDB();
+
+    // The explore records (see exploredb-leveldb.h) for the blocks this TxDB
+    // connects and disconnects. Its transactions follow this TxDB's: it is in
+    // one whenever this TxDB is, it commits right after this TxDB commits,
+    // and it is dropped when this TxDB aborts. Only valid when
+    // CExploreDB::IsOpen().
+    CExploreDB& Explore();
 
     bool ActiveBatchIsNull()
     {
@@ -78,6 +70,7 @@ private:
     // A batch stores up writes and deletes for atomic application. When this
     // field is non-NULL, writes/deletes go there instead of directly to disk.
     leveldb::WriteBatch *activeBatch;
+    CExploreDB *pexploredb;  // created on first use by Explore()
     leveldb::Options options;
     bool fReadOnly;
     int nVersion;
@@ -274,12 +267,7 @@ protected:
 public:
     bool TxnBegin();
     bool TxnCommit();
-    bool TxnAbort()
-    {
-        delete activeBatch;
-        activeBatch = NULL;
-        return true;
-    }
+    bool TxnAbort();
 
     bool ReadVersion(int& nVersion)
     {
@@ -296,89 +284,10 @@ public:
                          const string& strSearch,
                          bool fActiveBatchOK);
 
-    bool WriteExploreSentinel(int value=0);
-    bool ReadAddrQty(const exploreKey_t& t, const std::string& addr, int& qtyRet);
-    bool WriteAddrQty(const exploreKey_t& t, const std::string& addr, const int& qty);
-
-     // Parameters - t:type, addr:address, qty:quantity,
-     //              value:input_info|output_info|inout_lookup|inout_list
-    template<typename T>
-    bool ReadAddrTx(const exploreKey_t& t, const string& addr, const int& qty,
-                    T& value)
-    {
-        value.SetNull();
-        pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-        return ReadRecord(key, value);
-    }
-    template<typename T>
-    bool WriteAddrTx(const exploreKey_t& t, const string& addr, const int& qty,
-                     const T& value)
-    {
-        pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-        return Write(key, value);
-    }
-
-    bool RemoveAddrTx(const exploreKey_t& t, const std::string& addr, const int& qty);
-    bool AddrTxIsViable(const exploreKey_t& t, const std::string& addr, const int& qty);
-
-    template<typename T>
-    bool ReadAddrList(const exploreKey_t& t, const string& addr, const int& qty,
-                      T& value)
-    {
-        value.SetNull();
-        pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-        return ReadRecord(key, value);
-    }
-    template<typename T>
-    bool WriteAddrList(const exploreKey_t& t, const string& addr, const int& qty,
-                       const T& value)
-    {
-        pair<ss_key_t, int> key = make_pair(make_pair(t, addr), qty);
-        return Write(key, value);
-    }
-
-    bool RemoveAddrList(const exploreKey_t& t, const std::string& addr, const int& qty);
-    bool AddrListIsViable(const exploreKey_t& t, const std::string& addr, const int& qty);
-
-    bool ReadAddrLookup(const exploreKey_t& t, const std::string& addr,
-                        const uint256& txid, const int& n,
-                        int& qtyRet);
-    bool WriteAddrLookup(const exploreKey_t& t, const std::string& addr,
-                         const uint256& txid, const int& n,
-                         const int& qty);
-    bool RemoveAddrLookup(const exploreKey_t& t, const std::string& addr,
-                          const uint256& txid, const int& n);
-    bool AddrLookupIsViable(const exploreKey_t& t, const std::string& addr,
-                            const uint256& txid, const int& n);
-    bool ReadAddrValue(const exploreKey_t& t, const std::string& addr,
-                       int64_t& vRet);
-    bool WriteAddrValue(const exploreKey_t& t, const std::string& addr,
-                        const int64_t& v);
-    bool AddrValueIsViable(const exploreKey_t& t, const std::string& addr);
-    bool ReadAddrSet(const exploreKey_t& t, const int64_t b,
-                     std::set<std::string>& sRet);
-    bool WriteAddrSet(const exploreKey_t& t, const int64_t b, const std::set<std::string>& s);
-    bool RemoveAddrSet(const exploreKey_t& t, const int64_t b);
-
-    bool ReadExploreTx(const uint256& txid, ExploreTx& extxRet);
-    bool WriteExploreTx(const uint256& txid, const ExploreTx& extx);
-    bool RemoveExploreTx(const uint256& txid);
-
-    // Movement index (see ExploreMovement.hpp). A dense sequence 1..qty of
-    // transactions that moved value between parties, appended as blocks
-    // connect and unwound as they disconnect.
-    bool ReadMovementQty(int& qtyRet);
-    bool WriteMovementQty(const int& qty);
-    bool ReadMovement(const int& n, ExploreMovement& moveRet);
-    bool WriteMovement(const int& n, const ExploreMovement& move);
-    bool RemoveMovement(const int& n);
-
-    // Explore index version (see EXPLORE_DB_VERSION). An index written
-    // before versioning has no record and reads as version 1.
-    bool ReadExploreVersion(int& nVersionRet);
-    bool WriteExploreVersion(int nVersion);
-    // whether any explore index has been started (the genesis block writes it)
-    bool HasExploreSentinel();
+    // Explore records written into the txleveldb by versions before
+    // v3.4.2.0, which kept them here rather than in exploredb.
+    bool HasLegacyExploreRecords();
+    bool EraseLegacyExploreRecords();
 
     bool ReadTxIndex(uint256 hash, CTxIndex& txindex);
     bool UpdateTxIndex(uint256 hash, const CTxIndex& txindex);

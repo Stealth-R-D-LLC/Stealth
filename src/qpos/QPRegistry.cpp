@@ -1750,6 +1750,22 @@ bool QPRegistry::UpdateOnNewTimeInternal(unsigned int nTime,
 
     fWriteSnapshot = fWriteSnapshot && (hash != hashBlockLastSnapshot);
 
+    // Snapshots are keyed by height alone, so only a registry that follows
+    // the main chain may write or erase them. A temp registry checking a
+    // side branch would otherwise replace the main chain's snapshot at that
+    // height with the side branch's state (and move bestRegistryHeight back
+    // to it), and the next start would replay the main chain from a registry
+    // that does not belong to it.
+    if (fWriteSnapshot || fEraseSnapshot)
+    {
+        CMapBlockIndex::const_iterator mi = mapBlockIndex.find(hash);
+        if ((mi == mapBlockIndex.end()) || !mi->second->IsInMainChain())
+        {
+            fWriteSnapshot = false;
+            fEraseSnapshot = false;
+        }
+    }
+
     CTxDB txdb;
     fEraseSnapshot = fEraseSnapshot && txdb.RegistrySnapshotIsViable(nHeight);
 

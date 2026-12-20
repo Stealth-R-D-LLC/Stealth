@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "txdb-leveldb.h"
+#include "exploredb-leveldb.h"
 #include "base58.h"
 #include "main.h"
 #include "explore.hpp"
@@ -135,10 +136,11 @@ static bool ExploreReadInOutTxID(CTxDB& txdb,
                                  const ExploreInOutLookup& inout,
                                  uint256& txidRet)
 {
+    CExploreDB& exploredb = txdb.Explore();
     if (inout.IsInput())
     {
         ExploreInput in;
-        if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddr, inout.GetID(), in))
+        if (!exploredb.ReadAddrTx(ADDR_TX_INPUT, strAddr, inout.GetID(), in))
         {
             return false;
         }
@@ -149,7 +151,7 @@ static bool ExploreReadInOutTxID(CTxDB& txdb,
         ExploreOutput out;
         const exploreKey_t& t = inout.IsReward() ? ADDR_TX_REWARD :
                                                    ADDR_TX_OUTPUT;
-        if (!txdb.ReadAddrTx(t, strAddr, inout.GetID(), out))
+        if (!exploredb.ReadAddrTx(t, strAddr, inout.GetID(), out))
         {
             return false;
         }
@@ -369,17 +371,18 @@ static bool ExploreConnectReward(CTxDB& txdb,
                                  const int nVout,
                                  const int64_t nReward)
 {
+    CExploreDB& exploredb = txdb.Explore();
    /***************************************************************
     * 1. add the reward record
     ***************************************************************/
     int64_t nBalance;
-    if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalance))
+    if (!exploredb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalance))
     {
         return _Err("ExploreConnectReward() : can't read addr balance",
                     strAddr, -1, txid, nVout);
     }
     int nQtyRewards;
-    if (!txdb.ReadAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
+    if (!exploredb.ReadAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
     {
         return _Err("ExploreConnectReward() : can't read qty rewards",
                     strAddr, nQtyRewards, txid, nVout);
@@ -391,20 +394,20 @@ static bool ExploreConnectReward(CTxDB& txdb,
                     strAddr, nQtyRewards, txid, nVout);
     }
     nQtyRewards += 1;
-    if (txdb.AddrTxIsViable(ADDR_TX_REWARD, strAddr, nQtyRewards))
+    if (exploredb.AddrTxIsViable(ADDR_TX_REWARD, strAddr, nQtyRewards))
     {
         // This should never happen: reward record already exists
         return _Err("ExploreConnectReward() : TSNH reward exists",
                     strAddr, nQtyRewards, txid, nVout);
     }
-    if (!txdb.WriteAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
+    if (!exploredb.WriteAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
     {
         return _Err("ExploreConnectReward() : can't write qty rewards",
                     strAddr, nQtyRewards, txid, nVout);
     }
     ExploreOutput reward;
     reward.Set(txid, nVout, nReward, nBalance);
-    if (!txdb.WriteAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards, reward))
+    if (!exploredb.WriteAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards, reward))
     {
         return _Err("ExploreConnectReward() : can't write reward",
                     strAddr, nQtyRewards, txid, nVout);
@@ -414,7 +417,7 @@ static bool ExploreConnectReward(CTxDB& txdb,
     * 2. add the in-out
     ***************************************************************/
     int nQtyInOuts;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+    if (!exploredb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
     {
         return _Err("ExploreConnectReward() : can't read qty in-outs",
                     strAddr, nQtyInOuts, txid, nVout);
@@ -426,19 +429,19 @@ static bool ExploreConnectReward(CTxDB& txdb,
                     strAddr, nQtyInOuts, txid, nVout);
     }
     nQtyInOuts += 1;
-    if (txdb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+    if (exploredb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
     {
         // This should never happen: in-out already exists
         return _Err("ExploreConnectReward() : TSNH reward in-out exists",
                     strAddr, nQtyInOuts, txid, nVout);
     }
-    if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+    if (!exploredb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
     {
         return _Err("ExploreConnectReward() : can't write qty of in-outs",
                     strAddr, nQtyInOuts, txid, nVout);
     }
     ExploreInOutLookup newInOut = ExploreInOutLookup::Reward(nQtyRewards);
-    if (!txdb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
+    if (!exploredb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
     {
         return _Err("ExploreConnectReward() : can't write reward in-out",
                     strAddr, nQtyInOuts, txid, nVout);
@@ -456,7 +459,7 @@ static bool ExploreConnectReward(CTxDB& txdb,
     * 3. add the in-out to the iolist (vector of in-outs)
     ***************************************************************/
     int nQtyVIOStored;
-    if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
+    if (!exploredb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
     {
         return _Err("ExploreConnectReward() : can't read qty vios",
                     strAddr, nQtyVIOStored, txid, nVout);
@@ -471,7 +474,7 @@ static bool ExploreConnectReward(CTxDB& txdb,
     ExploreInOutList iolist(nHeight, nVtx);
     if (nQtyVIOStored > 0)
     {
-        if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
+        if (!exploredb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
         {
             return _Err("ExploreConnectReward() : can't read in-out list",
                         strAddr, nQtyVIOStored, txid, nVout);
@@ -493,7 +496,7 @@ static bool ExploreConnectReward(CTxDB& txdb,
     {
         // new tx: new record means new vio
         nQtyVIO += 1;
-        if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
         {
             return _Err("ExploreConnectReward() : can't write qty of txs",
                         strAddr, nQtyVIO, txid, nVout);
@@ -501,7 +504,7 @@ static bool ExploreConnectReward(CTxDB& txdb,
         iolist.Clear(nHeight, nVtx);
     }
     iolist.vinouts.push_back(newInOut.Get());
-    if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+    if (!exploredb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
     {
         return _Err("ExploreConnectReward() : can't write vio",
                     strAddr, nQtyVIO, txid, nVout);
@@ -511,13 +514,13 @@ static bool ExploreConnectReward(CTxDB& txdb,
     * 4. update the value in (the reward is what was received)
     ***************************************************************/
     int64_t nValueIn;
-    if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+    if (!exploredb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
     {
         return _Err("ExploreConnectReward() : can't read addr value in",
                     strAddr, -1, txid, nVout);
     }
     nValueIn += nReward;
-    if (!txdb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+    if (!exploredb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
     {
         return _Err("ExploreConnectReward() : can't write addr value in",
                     strAddr, -1, txid, nVout);
@@ -534,11 +537,12 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
                                     const int nVout,
                                     const int64_t nReward)
 {
+    CExploreDB& exploredb = txdb.Explore();
    /***************************************************************
     * 1. remove the reward record
     ***************************************************************/
     int nQtyRewards;
-    if (!txdb.ReadAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
+    if (!exploredb.ReadAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards))
     {
         return _Err("ExploreDisconnectReward() : can't read qty rewards",
                     strAddr, nQtyRewards, txid, nVout);
@@ -550,7 +554,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
                     strAddr, nQtyRewards, txid, nVout);
     }
     ExploreOutput storedReward;
-    if (!txdb.ReadAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards, storedReward))
+    if (!exploredb.ReadAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards, storedReward))
     {
         return _Err("ExploreDisconnectReward() : can't read reward",
                     strAddr, nQtyRewards, txid, nVout);
@@ -563,12 +567,12 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
         return _Err("ExploreDisconnectReward() : TSNH stored reward doesn't match",
                     strAddr, nQtyRewards, txid, nVout);
     }
-    if (!txdb.RemoveAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards))
+    if (!exploredb.RemoveAddrTx(ADDR_TX_REWARD, strAddr, nQtyRewards))
     {
         return _Err("ExploreDisconnectReward() : can't remove reward",
                     strAddr, nQtyRewards, txid, nVout);
     }
-    if (!txdb.WriteAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards - 1))
+    if (!exploredb.WriteAddrQty(ADDR_QTY_REWARD, strAddr, nQtyRewards - 1))
     {
         return _Err("ExploreDisconnectReward() : can't write qty rewards",
                     strAddr, nQtyRewards - 1, txid, nVout);
@@ -578,7 +582,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
     * 2. remove the in-out
     ***************************************************************/
     int nQtyInOuts;
-    if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+    if (!exploredb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
     {
         return _Err("ExploreDisconnectReward() : can't read qty in-outs",
                     strAddr, nQtyInOuts, txid, nVout);
@@ -590,7 +594,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
                     strAddr, nQtyInOuts, txid, nVout);
     }
     ExploreInOutLookup storedInOut;
-    if (!txdb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
+    if (!exploredb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
     {
         return _Err("ExploreDisconnectReward() : can't read in-out",
                     strAddr, nQtyInOuts, txid, nVout);
@@ -601,12 +605,12 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
         return _Err("ExploreDisconnectReward() : TSNH stored in-out doesn't match",
                     strAddr, nQtyInOuts, txid, nVout);
     }
-    if (!txdb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+    if (!exploredb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
     {
         return _Err("ExploreDisconnectReward() : can't remove in-out",
                     strAddr, nQtyInOuts, txid, nVout);
     }
-    if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts - 1))
+    if (!exploredb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts - 1))
     {
         return _Err("ExploreDisconnectReward() : can't write qty in-outs",
                     strAddr, nQtyInOuts - 1, txid, nVout);
@@ -624,7 +628,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
     * 3. remove the in-out from the iolist (vector of in-outs)
     ***************************************************************/
     int nQtyVIO;
-    if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+    if (!exploredb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
     {
         return _Err("ExploreDisconnectReward() : can't read qty vios",
                     strAddr, nQtyVIO, txid, nVout);
@@ -636,7 +640,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
                     strAddr, nQtyVIO, txid, nVout);
     }
     ExploreInOutList iolist;
-    if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+    if (!exploredb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
     {
         return _Err("ExploreDisconnectReward() : can't read vio",
                     strAddr, nQtyVIO, txid, nVout);
@@ -650,18 +654,18 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
     iolist.vinouts.pop_back();
     if (iolist.vinouts.empty())
     {
-        if (!txdb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
+        if (!exploredb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
         {
             return _Err("ExploreDisconnectReward() : TSNH can't remove vio",
                         strAddr, nQtyVIO, txid, nVout);
         }
-        if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO - 1))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO - 1))
         {
             return _Err("ExploreDisconnectReward() : TSNH can't write qty vios",
                         strAddr, nQtyVIO - 1, txid, nVout);
         }
     }
-    else if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+    else if (!exploredb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
     {
         return _Err("ExploreDisconnectReward() : TSNH can't write vio",
                     strAddr, nQtyVIO, txid, nVout);
@@ -671,7 +675,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
     * 4. update the value in
     ***************************************************************/
     int64_t nValueIn;
-    if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+    if (!exploredb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
     {
         return _Err("ExploreDisconnectReward() : can't read addr value in",
                     strAddr, -1, txid, nVout);
@@ -682,7 +686,7 @@ static bool ExploreDisconnectReward(CTxDB& txdb,
         return _Err("ExploreDisconnectReward() : TSNH reward exceeds value in",
                     strAddr, -1, txid, nVout);
     }
-    if (!txdb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn - nReward))
+    if (!exploredb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn - nReward))
     {
         return _Err("ExploreDisconnectReward() : can't write addr value in",
                     strAddr, -1, txid, nVout);
@@ -704,6 +708,7 @@ bool ExploreConnectInput(CTxDB& txdb,
                          set<int64_t>& setAddressBalancesRemoveRet,
                          const bool fMoneyFlow)
 {
+    CExploreDB& exploredb = txdb.Explore();
     const CTxIn& txIn = tx.vin[n];
     const CTxOut txOut = GetOutputFor(txIn, mapInputs);
     const int64_t nValue = txOut.nValue;
@@ -739,7 +744,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         ***************************************************************/
         // lookup the OutputID for the previous output
         int nOutputID = -1;
-        if (!txdb.ReadAddrLookup(ADDR_LOOKUP_OUTPUT,
+        if (!exploredb.ReadAddrLookup(ADDR_LOOKUP_OUTPUT,
                                  strAddr, txIn.prevout.hash, txIn.prevout.n,
                                  nOutputID))
         {
@@ -757,7 +762,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         }
         // for sanity: check that the explore db and chain are synced
         ExploreOutput storedOut;
-        if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
+        if (!exploredb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
         {
             return _Err("ExploreConnectInput(): can't read prev output",
                         strAddr, nOutputID, txid, n,
@@ -788,7 +793,7 @@ bool ExploreConnectInput(CTxDB& txdb,
 
         // write the previous output back, marked as spent
         storedOut.Spend(txid, n);
-        if (!txdb.WriteAddrTx(ADDR_TX_OUTPUT,
+        if (!exploredb.WriteAddrTx(ADDR_TX_OUTPUT,
                               strAddr, nOutputID, storedOut))
         {
             return _Err("ExploreConnectInput(): can't write prev output",
@@ -800,7 +805,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         * 2. update the balance
         ***************************************************************/
         int64_t nBalanceOld;
-        if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
+        if (!exploredb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
         {
             return _Err("ExploreConnectInput() : can't read addr balance",
                         strAddr, -1, txid, n,
@@ -815,7 +820,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         }
         int64_t nBalanceNew = nBalanceOld - nValue;
         // no desire to remove evidence of this address here, even if no balance
-        if (!txdb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
+        if (!exploredb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
         {
             return _Err("ExploreConnectInput() : can't write addr balance",
                         strAddr, -1, txid, n,
@@ -826,7 +831,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         * 3. add the input
         ***************************************************************/
         int nQtyInputs;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInputs))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInputs))
         {
             return _Err("ExploreConnectInput() : can't read qty inputs",
                         strAddr, nQtyInputs, txid, n,
@@ -840,7 +845,7 @@ bool ExploreConnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         nQtyInputs += 1;
-        if (txdb.AddrTxIsViable(ADDR_TX_INPUT, strAddr, nQtyInputs))
+        if (exploredb.AddrTxIsViable(ADDR_TX_INPUT, strAddr, nQtyInputs))
         {
             // This should never happen, input tx already exists
             return _Err("ExploreConnectInput() : TSNH input tx exists",
@@ -848,7 +853,7 @@ bool ExploreConnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         // write the new index record
-        if (!txdb.WriteAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInputs))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInputs))
         {
             return _Err("ExploreConnectInput() : can't write qty of inputs",
                         strAddr, nQtyInputs, txid, n,
@@ -859,7 +864,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         newIn.Set(txid, n,
                   txIn.prevout.hash, txIn.prevout.n,
                   nValue, nBalanceNew);
-        if (!txdb.WriteAddrTx(ADDR_TX_INPUT, strAddr, nQtyInputs, newIn))
+        if (!exploredb.WriteAddrTx(ADDR_TX_INPUT, strAddr, nQtyInputs, newIn))
         {
             return _Err("ExploreConnectInput() : can't write input",
                         strAddr, nQtyInputs, txid, n,
@@ -873,7 +878,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         * 4. add the in-out
         ***************************************************************/
         int nQtyInOuts;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreConnectInput() : can't read qty in-outs",
                         strAddr, nQtyInOuts, txid, n,
@@ -887,7 +892,7 @@ bool ExploreConnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         nQtyInOuts += 1;
-        if (txdb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+        if (exploredb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
         {
             // This should never happen, input in-out tx already exists
             return _Err("ExploreConnectInput() : TSNH input in-out tx exists",
@@ -895,7 +900,7 @@ bool ExploreConnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         // write the new index record
-        if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreConnectInput() : can't write qty of in-outs",
                         strAddr, nQtyInOuts, txid, n,
@@ -903,7 +908,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         }
         // write the in-out record
         ExploreInOutLookup newInOut(nQtyInputs, true);
-        if (!txdb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
+        if (!exploredb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
         {
             return _Err("ExploreConnectInput() : can't write input in-out",
                         strAddr, nQtyInOuts, txid, n,
@@ -923,7 +928,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         ***************************************************************/
         // read the index (qty vios)
         int nQtyVIOStored;
-        if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
         {
             return _Err("ExploreConnectInput() : can't read qty vios",
                         strAddr, nQtyVIOStored, txid, n,
@@ -940,7 +945,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         else if (nQtyVIOStored > 0)
         {
             // not the first tx for address, read the vio
-            if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
+            if (!exploredb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
             {
                 return _Err("ExploreConnectInput() : can't read in-out list",
                             strAddr, nQtyVIOStored, txid, n,
@@ -1024,7 +1029,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         // new tx: write the new index record
         if (nQtyVIO == (nQtyVIOStored + 1))
         {
-            if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+            if (!exploredb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
             {
                 return _Err("ExploreConnectInput() : can't write qty of txs",
                             strAddr, nQtyVIO, txid, n,
@@ -1043,7 +1048,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         }
         // update or make a new record depending on qty vios
         iolist.vinouts.push_back(nNewData);
-        if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+        if (!exploredb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
         {
             return _Err("ExploreConnectInput() : can't write vio",
                         strAddr, nQtyVIO, txid, n,
@@ -1054,13 +1059,13 @@ bool ExploreConnectInput(CTxDB& txdb,
         * 6. update the value out (new input increases value out)
         ***************************************************************/
         int64_t nValueOut;
-        if (!txdb.ReadAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
+        if (!exploredb.ReadAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
         {
             return _Err("ExploreConnectInput() : can't read addr value out",
                         strAddr, -1, txid, n);
         }
         nValueOut += nValue;
-        if (!txdb.WriteAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
+        if (!exploredb.WriteAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
         {
             return _Err("ExploreConnectInput() : can't write addr value out",
                         strAddr, -1, txid, n);
@@ -1076,7 +1081,7 @@ bool ExploreConnectInput(CTxDB& txdb,
         // no tracking of dust balances here
         if (nBalanceOld > nMaxDust)
         {
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+            if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
             {
                 // This should never happen: no old balance
                 return error("ExploreConnectInput() : TSNH no balance set for %s",
@@ -1086,7 +1091,7 @@ bool ExploreConnectInput(CTxDB& txdb,
             setAddr.erase(strAddr);
             if (setAddr.empty())
             {
-                if (!txdb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
+                if (!exploredb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
                 {
                     return error("ExploreConnectInput() : can't remove addr set");
                 }
@@ -1095,7 +1100,7 @@ bool ExploreConnectInput(CTxDB& txdb,
             }
             else
             {
-                if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+                if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
                 {
                     return error("ExploreConnectInput() : can't write addr set");
                 }
@@ -1106,7 +1111,7 @@ bool ExploreConnectInput(CTxDB& txdb,
             //    (dust balances are not tracked this way)
             if (nBalanceNew > nMaxDust)
             {
-                if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+                if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
                 {
                     return error("ExploreConnectInput() : can't read addr set %s",
                                  FormatMoney(nBalanceNew).c_str());
@@ -1117,7 +1122,7 @@ bool ExploreConnectInput(CTxDB& txdb,
                     return error("ExploreConnectInput() : TSNH address unexpectedly in set: %s",
                                  strAddr.c_str());
                 }
-                if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+                if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
                 {
                     return error("ExploreConnectInput() : can't write addr set");
                 }
@@ -1159,6 +1164,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
                           set<int64_t>& setAddressBalancesRemoveRet,
                           const bool fMoneyFlow)
 {
+    CExploreDB& exploredb = txdb.Explore();
     if (tx.IsCoinStake() && (n == 0))
     {
         // skip coin stake marker output
@@ -1197,13 +1203,13 @@ bool ExploreConnectOutput(CTxDB& txdb,
         * 1. update the balance
         ***************************************************************/
         int64_t nBalanceOld;
-        if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
+        if (!exploredb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
         {
             return _Err("ExploreConnectOutput() : can't read addr balance",
                         strAddr, -1, txid, n);
         }
         int64_t nBalanceNew = nBalanceOld + nValue;
-        if (!txdb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
+        if (!exploredb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
         {
             return _Err("ExploreConnectOutput() : can't write addr balance",
                         strAddr, -1, txid, n);
@@ -1214,7 +1220,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         * 2. add the output
         ***************************************************************/
         int nQtyOutputs;
-        if (!txdb.ReadAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutputs))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutputs))
         {
             return _Err("ExploreConnectOutput() : can't read qty outputs",
                         strAddr, nQtyOutputs, txid, n);
@@ -1226,14 +1232,14 @@ bool ExploreConnectOutput(CTxDB& txdb,
                         strAddr, nQtyOutputs, txid, n);
         }
         nQtyOutputs += 1;
-        if (txdb.AddrTxIsViable(ADDR_TX_OUTPUT, strAddr, nQtyOutputs))
+        if (exploredb.AddrTxIsViable(ADDR_TX_OUTPUT, strAddr, nQtyOutputs))
         {
             // This should never happen, output tx already exists
             return _Err("ExploreConnectOutput() : TSNH output tx exists",
                         strAddr, nQtyOutputs, txid, n);
         }
         // write the new index record
-        if (!txdb.WriteAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutputs))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutputs))
         {
             return _Err("ExploreConnectOutput() : can't write qty of outputs",
                         strAddr, nQtyOutputs, txid, n);
@@ -1241,7 +1247,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         // write the output record
         ExploreOutput newOut;
         newOut.Set(txid, n, txOut.nValue, nBalanceNew);
-        if (!txdb.WriteAddrTx(ADDR_TX_OUTPUT, strAddr, nQtyOutputs, newOut))
+        if (!exploredb.WriteAddrTx(ADDR_TX_OUTPUT, strAddr, nQtyOutputs, newOut))
         {
             return _Err("ExploreConnectOutput() : can't write output",
                         strAddr, nQtyOutputs, txid, n);
@@ -1251,14 +1257,14 @@ bool ExploreConnectOutput(CTxDB& txdb,
         * 3. add the output lookup
         ***************************************************************/
         // ensure the output lookup does not exist
-        if (txdb.AddrLookupIsViable(ADDR_LOOKUP_OUTPUT, strAddr, txid, n))
+        if (exploredb.AddrLookupIsViable(ADDR_LOOKUP_OUTPUT, strAddr, txid, n))
         {
             // This should never happen, output lookup already exists
             return _Err("ExploreConnectOutput() : TSNH lookup exists",
                         strAddr, nQtyOutputs, txid, n);
         }
         // fetch the OutputID
-        if (!txdb.WriteAddrLookup(ADDR_LOOKUP_OUTPUT, strAddr, txid, n,
+        if (!exploredb.WriteAddrLookup(ADDR_LOOKUP_OUTPUT, strAddr, txid, n,
                                                      nQtyOutputs))
         {
             return _Err("ExploreConnectOutput() : can't write lookup",
@@ -1272,7 +1278,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         * 4. add the in-out
         ***************************************************************/
         int nQtyInOuts;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreConnectOutput() : can't read qty in-outs",
                         strAddr, nQtyInOuts, txid, n);
@@ -1284,21 +1290,21 @@ bool ExploreConnectOutput(CTxDB& txdb,
                         strAddr, nQtyInOuts, txid, n);
         }
         nQtyInOuts += 1;
-        if (txdb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+        if (exploredb.AddrTxIsViable(ADDR_TX_INOUT, strAddr, nQtyInOuts))
         {
             // This should never happen, output in-out tx already exists
             return _Err("ExploreConnectOutput() : TSNH output in-out tx exists",
                         strAddr, nQtyInOuts, txid, n);
         }
         // write the new index record
-        if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreConnectOutput() : can't write qty of in-outs",
                         strAddr, nQtyInOuts, txid, n);
         }
         // write the in-out record
         ExploreInOutLookup newInOut(nQtyOutputs, false);
-        if (!txdb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
+        if (!exploredb.WriteAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, newInOut))
         {
             return _Err("ExploreConnectOutput() : can't write output in-out",
                         strAddr, nQtyInOuts, txid, n);
@@ -1317,7 +1323,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         ***************************************************************/
         // read the index (qty vios)
         int nQtyVIOStored;
-        if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIOStored))
         {
             return _Err("ExploreConnectOutput() : can't read qty vios",
                         strAddr, nQtyVIOStored, txid, n);
@@ -1333,7 +1339,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         else if (nQtyVIOStored > 0)
         {
             // not the first tx for address, read the vio
-            if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
+            if (!exploredb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIOStored, iolist))
             {
                 return _Err("ExploreConnectOutput() : can't read in-out list",
                             strAddr, nQtyVIOStored, txid, n);
@@ -1407,7 +1413,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         // write the new index record if necessary
         if (nQtyVIO == (nQtyVIOStored + 1))
         {
-            if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+            if (!exploredb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
             {
                 return _Err("ExploreConnectOutput() : can't write qty of txs",
                             strAddr, nQtyVIO, txid, n);
@@ -1424,7 +1430,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         }
         // update or make a new record depending on qty vios
         iolist.vinouts.push_back(nNewData);
-        if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+        if (!exploredb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
         {
             return _Err("ExploreConnectOutput() : can't write vio",
                         strAddr, nQtyVIO, txid, n);
@@ -1434,13 +1440,13 @@ bool ExploreConnectOutput(CTxDB& txdb,
         * 6. update the value in (new output increases value in)
         ***************************************************************/
         int64_t nValueIn;
-        if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+        if (!exploredb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
         {
             return _Err("ExploreConnectOutput() : can't read addr value in",
                         strAddr, -1, txid, n);
         }
         nValueIn += nValue;
-        if (!txdb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+        if (!exploredb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
         {
             return _Err("ExploreConnectOutput() : can't write addr value in",
                         strAddr, -1, txid, n);
@@ -1455,7 +1461,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         // no tracking of dust balances here
         if (nBalanceOld > nMaxDust)
         {
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+            if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
             {
                 // This should never happen: no old balance
                 return error("ExploreConnectOutput() : TSNH no balance set for %s",
@@ -1465,7 +1471,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
             setAddr.erase(strAddr);
             if (setAddr.empty())
             {
-                if (!txdb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
+                if (!exploredb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
                 {
                     return error("ExploreConnectOutput() : can't remove addr set");
                 }
@@ -1474,7 +1480,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
             }
             else
             {
-                if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+                if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
                 {
                     return error("ExploreConnectOutput() : can't write addr set");
                 }
@@ -1486,7 +1492,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
         //    (dust balances are not tracked this way)
         if (nBalanceNew > nMaxDust)
         {
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+            if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
             {
                 return error("ExploreConnectOutput() : can't read addr set %s",
                              FormatMoney(nBalanceNew).c_str());
@@ -1497,7 +1503,7 @@ bool ExploreConnectOutput(CTxDB& txdb,
                 return error("ExploreConnectOutput() : TSNH address unexpectedly in set: %s",
                              strAddr.c_str());
             }
-            if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+            if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
             {
                 return error("ExploreConnectOutput() : can't write addr set");
             }
@@ -1536,6 +1542,7 @@ bool ExploreConnectTx(CTxDB& txdb,
                       const int nHeight,
                       const int nVtx)
 {
+    CExploreDB& exploredb = txdb.Explore();
     MapBalanceCounts mapAddressBalancesAdd;
     set<int64_t> setAddressBalancesRemove;
 
@@ -1674,17 +1681,17 @@ bool ExploreConnectTx(CTxDB& txdb,
     ExploreTx txInfo(hashBlock, nBlockTime, nHeight, nVtx,
                      vFrom, vTo, txflags);
 
-    txdb.WriteExploreTx(txid, txInfo);
+    exploredb.WriteExploreTx(txid, txInfo);
 
     // Movement index: append if this transaction moved value between parties.
     int64_t nMoveValue = 0;
     if (IsMovement(vFrom, vTo, nMoveValue))
     {
         int nQty = 0;
-        txdb.ReadMovementQty(nQty);
+        exploredb.ReadMovementQty(nQty);
         nQty += 1;
-        txdb.WriteMovement(nQty, ExploreMovement(txid, nHeight, nMoveValue));
-        txdb.WriteMovementQty(nQty);
+        exploredb.WriteMovement(nQty, ExploreMovement(txid, nHeight, nMoveValue));
+        exploredb.WriteMovementQty(nQty);
     }
 
     UpdateMapAddressBalances(mapAddressBalancesAdd,
@@ -1694,6 +1701,11 @@ bool ExploreConnectTx(CTxDB& txdb,
     return true;
 }
 
+// Connects one block's transactions to the explore index, and records the
+// block as the index's best. All of it lands in one explore transaction:
+// the caller's, when the txdb is in one (block connects during
+// SetBestChain()), and otherwise one of its own (the Step 9 rebuild), so an
+// interruption never leaves part of a block indexed.
 bool ExploreConnectBlock(CTxDB& txdb, const CBlock *const block)
 {
     const uint256 h = block->GetHash();
@@ -1709,17 +1721,15 @@ bool ExploreConnectBlock(CTxDB& txdb, const CBlock *const block)
         return error("ExploreConnectBlock() : TSNH block not in index");
     }
 
-    if (h == hashGenesisBlock)
-    {
-        if (fDebugExplore)
-        {
-            printf("ExploreConnectBlock(): writing explore sentinel\n");
-        }
-        txdb.WriteExploreSentinel();
-    }
-
     CDiskBlockIndex diskIndex;
     ReadDiskBlockIndex("ExploreConnectBlock", pmemIndex, diskIndex, &txdb);
+
+    CExploreDB& exploredb = txdb.Explore();
+    bool fOwnTxn = !exploredb.InTxn();
+    if (fOwnTxn)
+    {
+        exploredb.TxnBegin();
+    }
 
     int nVtx = 0;
     BOOST_FOREACH(const CTransaction& tx, block->vtx)
@@ -1727,9 +1737,27 @@ bool ExploreConnectBlock(CTxDB& txdb, const CBlock *const block)
         if (!ExploreConnectTx(txdb, tx, h,
                               diskIndex.nTime, diskIndex.nHeight, nVtx))
         {
+            if (fOwnTxn)
+            {
+                exploredb.TxnAbort();
+            }
             return false;
         }
         nVtx += 1;
+    }
+
+    if (!exploredb.WriteExploreBest(h, diskIndex.nHeight))
+    {
+        if (fOwnTxn)
+        {
+            exploredb.TxnAbort();
+        }
+        return error("ExploreConnectBlock() : WriteExploreBest failed");
+    }
+
+    if (fOwnTxn)
+    {
+        return exploredb.TxnCommit();
     }
     return true;
 }
@@ -1742,6 +1770,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                              set<int64_t>& setAddressBalancesRemoveRet,
                              const bool fMoneyFlow)
 {
+    CExploreDB& exploredb = txdb.Explore();
     const CTxOut& txOut = tx.vout[n];
     const int64_t nValue = txOut.nValue;
     const CScript &script = txOut.scriptPubKey;
@@ -1776,7 +1805,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         ***************************************************************/
         // fetch the OutputID
         int nOutputID = -1;
-        if (!txdb.ReadAddrLookup(ADDR_LOOKUP_OUTPUT, strAddr, txid, n,
+        if (!exploredb.ReadAddrLookup(ADDR_LOOKUP_OUTPUT, strAddr, txid, n,
                                                      nOutputID))
         {
             return _Err("ExploreDisconnectOutput() : can't read output ID",
@@ -1789,7 +1818,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                         strAddr, nOutputID, txid, n);
         }
         // finalize removal of the lookup
-        if (!txdb.RemoveAddrLookup(ADDR_LOOKUP_OUTPUT, strAddr, txid, n))
+        if (!exploredb.RemoveAddrLookup(ADDR_LOOKUP_OUTPUT, strAddr, txid, n))
         {
             return _Err("ExploreDisconnectOutput() : can't remove lookup",
                         strAddr, nOutputID, txid, n);
@@ -1799,7 +1828,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         * 2. remove the output
         ***************************************************************/
         int nQtyOutStored;
-        if (!txdb.ReadAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutStored))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutStored))
         {
             return _Err("ExploreDisconnectOutput() : can't read qty outputs",
                         strAddr, nOutputID, txid, n);
@@ -1812,7 +1841,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         }
         // for sanity: check that the explore db and chain are synced
         ExploreOutput storedOut;
-        if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
+        if (!exploredb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
         {
             return _Err("ExploreDisconnectOutput() : can't read output",
                         strAddr, nOutputID, txid, n);
@@ -1836,7 +1865,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                         strAddr, nOutputID, txid, n);
         }
         // finalize removal
-        if (!txdb.RemoveAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID))
+        if (!exploredb.RemoveAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID))
         {
             return _Err("ExploreDisconnectOutput() : can't remove output",
                         strAddr, nOutputID, txid, n);
@@ -1844,7 +1873,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         int nQtyOutputs = nQtyOutStored - 1;
         // there is no desire to remove evidence of this address here,
         // so we don't test for 0 outputs, etc
-        if (!txdb.WriteAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutputs))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_OUTPUT, strAddr, nQtyOutputs))
         {
             return _Err("ExploreDisconnectOutput() : can't write qty outputs",
                         strAddr, nQtyOutputs, txid, n);
@@ -1858,7 +1887,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         ***************************************************************/
         // read the qty in-outs
         int nQtyInOuts;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreDisconnectOutput() : can't read qty in-outs",
                         strAddr, nQtyInOuts, txid, n);
@@ -1871,7 +1900,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         }
         // read the in-out lookup
         ExploreInOutLookup storedInOut;
-        if (!txdb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
+        if (!exploredb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
         {
             return _Err("ExploreDisconnectOutput() : can't read in-out",
                         strAddr, nQtyInOuts, txid, n);
@@ -1889,7 +1918,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                         strAddr, nQtyInOuts, txid, n);
         }
         // finalize removal
-        if (!txdb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreDisconnectOutput() : can't remove in-out",
                         strAddr, nQtyInOuts, txid, n);
@@ -1897,7 +1926,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         nQtyInOuts -= 1;
         // there is no desire to remove evidence of this address here,
         // so we don't test for 0 outputs, etc
-        if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreDisconnectOutput() : can't write qty in-outs",
                         strAddr, nQtyInOuts, txid, n);
@@ -1916,7 +1945,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         ***************************************************************/
         // read the index (qty txs)
         int nQtyVIO;
-        if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
         {
             return _Err("ExploreDisconnectOutput() : can't read qty vios",
                         strAddr, nQtyVIO, txid, n);
@@ -1936,7 +1965,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         }
         // read the vio
         ExploreInOutList iolist;
-        if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+        if (!exploredb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
         {
             return _Err("ExploreDisconnectOutput() : can't read vio",
                         strAddr, nQtyVIO, txid, n);
@@ -1960,14 +1989,14 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         // last vio of the list, erase the current vio and decrement the index
         if (iolist.vinouts.empty())
         {
-            if (!txdb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
+            if (!exploredb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
             {
                 // This should never happen: can not remove vio record
                 return _Err("ExploreDisconnectOutput() : TSNH can't remove vio",
                             strAddr, nQtyVIO, txid, n);
             }
             nQtyVIO -= 1;
-            if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+            if (!exploredb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
             {
                 // This should never happen: can't write qty vios
                 return _Err("ExploreDisconnectOutput() : TSNH can't write qty vios",
@@ -1977,7 +2006,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         // vio still has in-outs, keep it around
         else
         {
-            if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+            if (!exploredb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
             {
                 // This should never happen: can't write the vio
                 return _Err("ExploreDisconnectOutput() : TSNH can't write vio",
@@ -1991,7 +2020,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         * 5. update the balance
         ***************************************************************/
         int64_t nBalanceOld;
-        if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
+        if (!exploredb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
         {
             return _Err("ExploreDisconnectOutput() : can't read addr balance",
                         strAddr, -1, txid, n);
@@ -2004,7 +2033,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         }
         int64_t nBalanceNew = nBalanceOld - nValue;
         // no desire to remove evidence of this address here, even if no balance
-        if (!txdb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
+        if (!exploredb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
         {
             return _Err("ExploreDisconnectOutput() : can't write addr balance",
                         strAddr, -1, txid, n);
@@ -2016,7 +2045,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
       if (fMoneyFlow)  // skipped for a stake payout, like steps 3 and 4
       {
         int64_t nValueIn;
-        if (!txdb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+        if (!exploredb.ReadAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
         {
             return _Err("ExploreDisconnectOutput() : can't read addr value in",
                         strAddr, -1, txid, n);
@@ -2029,7 +2058,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         }
         nValueIn -= nValue;
         // no desire to remove evidence of this address here, even if no value in
-        if (!txdb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
+        if (!exploredb.WriteAddrValue(ADDR_VALUEIN, strAddr, nValueIn))
         {
             return _Err("ExploreDisconnectOutput() : can't write addr value in",
                         strAddr, -1, txid, n);
@@ -2044,7 +2073,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
         // no tracking of dust balances here
         if (nBalanceOld > nMaxDust)
         {
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+            if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
             {
                 // This should never happen: no old balance
                 return error("ExploreDisconnectOutput() : TSNH no balance set for %s",
@@ -2054,7 +2083,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
             setAddr.erase(strAddr);
             if (setAddr.empty())
             {
-                if (!txdb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
+                if (!exploredb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
                 {
                     return error("ExploreDisconnectOutput() : can't remove addr set");
                 }
@@ -2063,7 +2092,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
             }
             else
             {
-                if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+                if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
                 {
                     return error("ExploreDisconnectOutput() : can't write addr set");
                 }
@@ -2074,7 +2103,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
             //    (dust balances are not tracked this way)
             if (nBalanceNew > nMaxDust)
             {
-                if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+                if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
                 {
                     return error("ExploreDisconnectOutput() : can't read addr set %s",
                                  FormatMoney(nBalanceNew).c_str());
@@ -2085,7 +2114,7 @@ bool ExploreDisconnectOutput(CTxDB& txdb,
                     return error("ExploreDisconnectOutput() : TSNH address unexpectedly in set: %s",
                                  strAddr.c_str());
                 }
-                if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+                if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
                 {
                     return error("ExploreDisconnectOutput() : can't write addr set");
                 }
@@ -2126,6 +2155,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                             set<int64_t>& setAddressBalancesRemoveRet,
                             const bool fMoneyFlow)
 {
+    CExploreDB& exploredb = txdb.Explore();
     const CTxIn& txIn = tx.vin[n];
     const CTxOut txOut = GetOutputFor(txIn, mapInputs);
     const int64_t nValue = txOut.nValue;
@@ -2158,7 +2188,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         * 1. remove the input
         ***************************************************************/
         int nQtyInStored;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInStored))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInStored))
         {
             return _Err("ExploreDisconnectInput() : can't read qty inputs",
                         strAddr, nQtyInStored, txid, n,
@@ -2173,7 +2203,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         // for sanity: check that db and chain are synced
         ExploreInput storedIn;
-        if (!txdb.ReadAddrTx(ADDR_TX_INPUT, strAddr, nQtyInStored, storedIn))
+        if (!exploredb.ReadAddrTx(ADDR_TX_INPUT, strAddr, nQtyInStored, storedIn))
         {
             return _Err("ExploreDisconnectInput() : can't read input",
                         strAddr, nQtyInStored, txid, n,
@@ -2194,7 +2224,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         // finalize removal
-        if (!txdb.RemoveAddrTx(ADDR_TX_INPUT, strAddr, nQtyInStored))
+        if (!exploredb.RemoveAddrTx(ADDR_TX_INPUT, strAddr, nQtyInStored))
         {
             return _Err("ExploreDisconnectInput() : can't remove input",
                         strAddr, nQtyInStored, txid, n,
@@ -2202,7 +2232,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         int nQtyInputs = nQtyInStored - 1;
         // no need to remove evidence of this address here even if balance is 0
-        if (!txdb.WriteAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInputs))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_INPUT, strAddr, nQtyInputs))
         {
             return _Err("ExploreDisconnectInput() : can't write qty of inputs",
                         strAddr, nQtyInputs, txid, n,
@@ -2217,7 +2247,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         * 2. remove the in-out
         ***************************************************************/
         int nQtyInOuts;
-        if (!txdb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreDisconnectInput() : can't read qty in-outs",
                         strAddr, nQtyInOuts, txid, n,
@@ -2232,7 +2262,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         // for sanity: check that the explore db and chain are synced
         ExploreInOutLookup storedInOut;
-        if (!txdb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
+        if (!exploredb.ReadAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts, storedInOut))
         {
             return _Err("ExploreDisconnectInput() : can't read in-out",
                         strAddr, nQtyInOuts, txid, n,
@@ -2253,7 +2283,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         // finalize removal
-        if (!txdb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.RemoveAddrTx(ADDR_TX_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreDisconnectInput() : can't remove in-out",
                         strAddr, nQtyInOuts, txid, n,
@@ -2262,7 +2292,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         nQtyInOuts -= 1;
         // there is no desire to remove evidence of this address here,
         // so we don't test for 0 outputs, etc
-        if (!txdb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
+        if (!exploredb.WriteAddrQty(ADDR_QTY_INOUT, strAddr, nQtyInOuts))
         {
             return _Err("ExploreDisconnectInput() : can't write qty in-outs",
                         strAddr, nQtyInOuts, txid, n,
@@ -2282,7 +2312,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         ***************************************************************/
         // read the index (qty txs)
         int nQtyVIO;
-        if (!txdb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+        if (!exploredb.ReadAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
         {
             return _Err("ExploreDisconnectInput() : can't read qty vios",
                         strAddr, nQtyVIO, txid, n,
@@ -2305,7 +2335,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         // read the vio
         ExploreInOutList iolist;
-        if (!txdb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+        if (!exploredb.ReadAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
         {
             return _Err("ExploreDisconnectInput() : can't read vio",
                         strAddr, nQtyVIO, txid, n,
@@ -2332,7 +2362,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         // last vio of the list, erase the current vio and decrement the index
         if (iolist.vinouts.empty())
         {
-            if (!txdb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
+            if (!exploredb.RemoveAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO))
             {
                 // This should never happen: can not remove vio record
                 return _Err("ExploreDisconnectInput() : TSNH can't remove vio",
@@ -2340,7 +2370,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                             txIn.prevout.hash, txIn.prevout.n);
             }
             nQtyVIO -= 1;
-            if (!txdb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
+            if (!exploredb.WriteAddrQty(ADDR_QTY_VIO, strAddr, nQtyVIO))
             {
                 // This should never happen: can't write qty vios
                 return _Err("ExploreDisconnectInput() : TSNH can't write qty vios",
@@ -2351,7 +2381,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         // vio still has in-outs, keep it around
         else
         {
-            if (!txdb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
+            if (!exploredb.WriteAddrList(ADDR_LIST_VIO, strAddr, nQtyVIO, iolist))
             {
                 // This should never happen: can't write the vio
                 return _Err("ExploreDisconnectInput() : TSNH can't write vio",
@@ -2367,7 +2397,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         ***************************************************************/
         // lookup the OutputID
         int nOutputID = -1;
-        if (!txdb.ReadAddrLookup(ADDR_LOOKUP_OUTPUT,
+        if (!exploredb.ReadAddrLookup(ADDR_LOOKUP_OUTPUT,
                                  strAddr, txIn.prevout.hash, txIn.prevout.n,
                                  nOutputID))
         {
@@ -2384,7 +2414,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         // for sanity: check that the explore db and chain are synced
         ExploreOutput storedOut;
-        if (!txdb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
+        if (!exploredb.ReadAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
         {
             return _Err("ExploreDisconnectInput() : can't read output",
                         strAddr, nOutputID, txid, n,
@@ -2427,7 +2457,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         // write the prev output as unspent
         storedOut.Unspend();
-        if (!txdb.WriteAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
+        if (!exploredb.WriteAddrTx(ADDR_TX_OUTPUT, strAddr, nOutputID, storedOut))
         {
             return _Err("ExploreDisconnectInput() : can't write output as spent",
                         strAddr, nOutputID, txid, n,
@@ -2438,14 +2468,14 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         * 5. update the balance
         ***************************************************************/
         int64_t nBalanceOld;
-        if (!txdb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
+        if (!exploredb.ReadAddrValue(ADDR_BALANCE, strAddr, nBalanceOld))
         {
             return _Err("ExploreDisconnectTx() : can't read addr balance",
                         strAddr, -1, txid, n,
                         txIn.prevout.hash, txIn.prevout.n);
         }
         int64_t nBalanceNew = nBalanceOld + nValue;
-        if (!txdb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
+        if (!exploredb.WriteAddrValue(ADDR_BALANCE, strAddr, nBalanceNew))
         {
             return _Err("ExploreDisconnectInput() : can't write addr balance",
                         strAddr, -1, txid, n,
@@ -2458,7 +2488,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
       if (fMoneyFlow)  // skipped for a stake payout, like steps 2 and 3
       {
         int64_t nValueOut;
-        if (!txdb.ReadAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
+        if (!exploredb.ReadAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
         {
             return _Err("ExploreDisconnectInput() : can't read addr value out",
                         strAddr, -1, txid, n);
@@ -2472,7 +2502,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         }
         nValueOut -= nValue;
         // don't remove evidence of this address here, even if no value out
-        if (!txdb.WriteAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
+        if (!exploredb.WriteAddrValue(ADDR_VALUEOUT, strAddr, nValueOut))
         {
             return _Err("ExploreDisconnectInput() : can't write addr value out",
                         strAddr, -1, txid, n);
@@ -2487,7 +2517,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         // no tracking of dust balances here
         if (nBalanceOld > nMaxDust)
         {
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+            if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
             {
                 // This should never happen: no old balance
                 return error("ExploreDisconnectInput() : TSNH no balance set for %s",
@@ -2497,7 +2527,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
             setAddr.erase(strAddr);
             if (setAddr.empty())
             {
-                if (!txdb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
+                if (!exploredb.RemoveAddrSet(ADDR_SET_BAL, nBalanceOld))
                 {
                     return error("ExploreDisconnectInput() : can't remove addr set");
                 }
@@ -2506,7 +2536,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
             }
             else
             {
-                if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
+                if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceOld, setAddr))
                 {
                     return error("ExploreDisconnectInput() : can't write addr set");
                 }
@@ -2518,7 +2548,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
         //    (dust balances are not tracked this way)
         if (nBalanceNew > nMaxDust)
         {
-            if (!txdb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+            if (!exploredb.ReadAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
             {
                 return error("ExploreDisconnectInput() : can't read addr set %s",
                              FormatMoney(nBalanceNew).c_str());
@@ -2529,7 +2559,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
                 return error("ExploreDisconnectInput() : TSNH address unexpectedly in set: %s",
                              strAddr.c_str());
             }
-            if (!txdb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
+            if (!exploredb.WriteAddrSet(ADDR_SET_BAL, nBalanceNew, setAddr))
             {
                 return error("ExploreDisconnectInput() : can't write addr set");
             }
@@ -2562,6 +2592,7 @@ bool ExploreDisconnectInput(CTxDB& txdb,
 
 bool ExploreDisconnectTx(CTxDB& txdb, const CTransaction &tx)
 {
+    CExploreDB& exploredb = txdb.Explore();
     MapBalanceCounts mapAddressBalancesAdd;
     set<int64_t> setAddressBalancesRemove;
 
@@ -2586,14 +2617,14 @@ bool ExploreDisconnectTx(CTxDB& txdb, const CTransaction &tx)
     // which is what would silently desynchronise the counter.
     {
         int nQty = 0;
-        txdb.ReadMovementQty(nQty);
+        exploredb.ReadMovementQty(nQty);
         if (nQty > 0)
         {
             ExploreMovement move;
-            if (txdb.ReadMovement(nQty, move) && (move.txid == txid))
+            if (exploredb.ReadMovement(nQty, move) && (move.txid == txid))
             {
-                txdb.RemoveMovement(nQty);
-                txdb.WriteMovementQty(nQty - 1);
+                exploredb.RemoveMovement(nQty);
+                exploredb.WriteMovementQty(nQty - 1);
             }
         }
     }
@@ -2638,7 +2669,7 @@ bool ExploreDisconnectTx(CTxDB& txdb, const CTransaction &tx)
         }
     }
 
-    txdb.RemoveExploreTx(txid);
+    exploredb.RemoveExploreTx(txid);
 
     UpdateMapAddressBalances(mapAddressBalancesAdd,
                              setAddressBalancesRemove,
@@ -2648,15 +2679,53 @@ bool ExploreDisconnectTx(CTxDB& txdb, const CTransaction &tx)
 }
 
 
+// The reverse of ExploreConnectBlock(), leaving the block's parent as the
+// index's best. Always runs inside the txdb's transaction (DisconnectBlock()
+// is only reached from Reorganize()), but makes its own if not.
 bool ExploreDisconnectBlock(CTxDB& txdb, const CBlock *const block)
 {
+    CMapBlockIndex::const_iterator mi = mapBlockIndex.find(block->hashPrevBlock);
+    if ((mi == mapBlockIndex.end()) || !(*mi).second)
+    {
+        return error("ExploreDisconnectBlock() : TSNH no parent in index");
+    }
+    CDiskBlockIndex diskIndexPrev;
+    ReadDiskBlockIndex("ExploreDisconnectBlock", (*mi).second,
+                       diskIndexPrev, &txdb);
+
+    CExploreDB& exploredb = txdb.Explore();
+    bool fOwnTxn = !exploredb.InTxn();
+    if (fOwnTxn)
+    {
+        exploredb.TxnBegin();
+    }
+
     // iterate backwards through everything on the disconnect
     BOOST_REVERSE_FOREACH(const CTransaction& tx, block->vtx)
     {
         if (!ExploreDisconnectTx(txdb, tx))
         {
+            if (fOwnTxn)
+            {
+                exploredb.TxnAbort();
+            }
             return false;
         }
+    }
+
+    if (!exploredb.WriteExploreBest(block->hashPrevBlock,
+                                    diskIndexPrev.nHeight))
+    {
+        if (fOwnTxn)
+        {
+            exploredb.TxnAbort();
+        }
+        return error("ExploreDisconnectBlock() : WriteExploreBest failed");
+    }
+
+    if (fOwnTxn)
+    {
+        return exploredb.TxnCommit();
     }
     return true;
 }
