@@ -37,20 +37,33 @@ Optional config file setting for `linearize-hashes`:
 
 Required configuration file settings:
 
-* `input`: bitcoind blocks/ directory containing "`blkNNNNN.dat`"
+* `input`: data directory containing "`blkNNNN.dat`"
 * `hashlist`: text file containing list of block hashes,
-   `linearized-hashes.py` output.
-* One of:
-  ** `output_file`: `bootstrap.dat` or
-  ** `output`: output directory for linearized
-     `blocks/blkNNNNN.dat` output
+   `linearize-hashes.py` output (or use `-H FILE`)
 
-Optional config file setting for `linearize-data`:
+Optional config file settings for `linearize-data`:
 
-* `netmagic`: network magic number
-* `hash_genesis`: hash of the genesis block
-* `max_out_sz`: maximum output file size (default 10*1000*1000*1000)
-* `split_timestamp`: Split files when a new month is first seen,
-                     in addition to reaching a maximum file size.
-* `file_timestamp`: Set each file's last-modified time to that of
-                    the most recent block in that file.
+* `output_file`: bootstrap file to write (default `bootstrap.dat`,
+  or use `-o FILE`)
+* `netmagic`: network magic number (default mainnet, `70352205`)
+* `chain_id`: hash of a block that must be in the hash list
+  (or use `-c HASH`)
+* `verbose`: report blocks on disk that are not in the hash list
+
+Run `./linearize-data.py -h` for the command line options.
+
+== Appending to a bootstrap
+
+A bootstrap file is just the blocks of the hash list, in order, with no
+header. To extend a bootstrap that ends at height N, make a hash list
+from N+1 (`linearize-hashes.py -m N+1 -M TOP`), make a partial
+bootstrap from it, and append that to the old bootstrap:
+
+[source,bash]
+----
+./linearize-data.py linearize.cfg -H hashlist.part.txt \
+    -c HASH_OF_BLOCK_N+1 -o bootstrap-part.dat
+cat bootstrap-N.dat bootstrap-part.dat > bootstrap.dat
+----
+
+The result is byte-identical to a bootstrap made from the full hash list.
