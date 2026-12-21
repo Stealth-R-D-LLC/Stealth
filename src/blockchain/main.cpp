@@ -8377,6 +8377,25 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 }
                 fCheck = false;
             }
+            // Find where the block's branch leaves the main chain, so its
+            // length can be checked below. The walk above covers only
+            // heights above the best block, where no block is in the main
+            // chain, so it never finds the fork. Without this, a branch of
+            // any length below the best height was accepted, and checking
+            // each of its blocks replayed the registry from before the fork.
+            if (fCheck && !pmemIndexFork)
+            {
+                for (pmemIndex = pmemIndexPrev;
+                     pmemIndex;
+                     pmemIndex = pmemIndex->pprev)
+                {
+                    if (pmemIndex->IsInMainChain())
+                    {
+                        pmemIndexFork = pmemIndex;
+                        break;
+                    }
+                }
+            }
         }
         if (fCheck)
         {
