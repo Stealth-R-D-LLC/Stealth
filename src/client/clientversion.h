@@ -8,7 +8,7 @@
 // These need to be macros, as version.cpp's and bitcoin-qt.rc's voodoo requires it
 #define CLIENT_VERSION_MAJOR       3
 #define CLIENT_VERSION_MINOR       5
-#define CLIENT_VERSION_REVISION    1
+#define CLIENT_VERSION_REVISION    2
 #define CLIENT_VERSION_BUILD       0
 
 // cloners: add your new forks higher than highest here
@@ -43,6 +43,7 @@ static const int CLIENT_PROTOCOL_VERSION = 64200;
 
 // proto   version   notes
 // -----   -------    ----------------------------------------------------------
+//       : 3.5.2.0  : Keep staking after a non-sequential reorg
 //       : 3.5.1.0  : Refuse over-long forks, quieter logs
 //       : 3.5.0.0  : Fixed stuck restarts from qPoS snapshots, exploredb, clean Tor shutdown
 //       : 3.4.1.0  : Fixed feeless reorg failure, Explore stake rewards, RPC shutdown
