@@ -755,13 +755,13 @@ void QPRegistry::CheckSynced()
                 }
                 ExitReplayModeInternal();
             }
-            else
+            else if (fDebugQPoS)
             {
                 printf("QPRegistry::CheckSynced(): NOT exiting replay mode "
                        "(time outside current slot window)\n");
             }
         }
-        else if (!IsInitialBlockDownload())
+        else if (fDebugQPoS && !IsInitialBlockDownload())
         {
             printf("QPRegistry::CheckSynced(): NOT exiting replay mode "
                    "(%" PRIu64 " < %" PRIu64 ")\n",
