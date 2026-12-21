@@ -6391,6 +6391,15 @@ bool ProcessBlock(CNode* pfrom,
                     nBestHeight,
                     hashBestChain.ToString().c_str());
             }
+            // SetNull() put the main registry into replay mode: restore
+            //    the replay state it had before the rewind, as the other
+            //    registry copies do, or block production stops until
+            //    CheckSynced() happens to land in a current slot window.
+            if (fExitReplay)
+            {
+                pregistryMain->ExitReplayMode();
+            }
+            pregistryMain->CheckSynced();
         }
         else
         {
