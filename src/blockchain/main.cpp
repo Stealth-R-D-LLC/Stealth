@@ -333,7 +333,10 @@ void GetRegistrySnapshot(CTxDB &txdb, int nReplay, QPRegistry *pregistryTemp)
     bool fReadSnapshot = false;
     while (nSnap >= GetPurchaseStart())
     {
-        if (pregistryTemp->ReadSnapshot(txdb, nSnap))
+        // Older snapshots are pruned, so most heights have none: check
+        // before reading, which would log an error for each missing one.
+        if (txdb.RegistrySnapshotIsViable(nSnap) &&
+            pregistryTemp->ReadSnapshot(txdb, nSnap))
         {
             fReadSnapshot = true;
             break;
@@ -434,6 +437,13 @@ bool RewindRegistry(CTxDB &txdb,
             return false;
         }
 
+        // Older snapshots are pruned (only every PERMANENT_SNAPSHOT_RATIO-th
+        // is kept), so skip heights without one instead of logging an error
+        // for each, e.g. when checking a side branch that forked long ago.
+        if (!txdb.RegistrySnapshotIsViable(nSnapHeight))
+        {
+            continue;
+        }
         nReadSnapCount += 1;
         if (pregistry->ReadSnapshot(txdb, nSnapHeight))
         {
