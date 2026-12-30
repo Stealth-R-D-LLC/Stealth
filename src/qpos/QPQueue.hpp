@@ -64,6 +64,7 @@ public:
     bool IsEmpty() const;
     unsigned int SlotProduced(unsigned int nSlot);
     bool IncrementSlot();
+    void SkipQueues(unsigned int nQueues);
     void Reset();
     void SummaryAsJSON(int nHeight, json_spirit::Object &objRet) const;
 

@@ -241,6 +241,16 @@ bool WriteDiskBlockIndex(const char* caller,
 }
 
 
+bool EraseDiskBlockIndex(const uint256& hash)
+{
+    {
+        LOCK(cs_mapCache);
+        RemoveFromCacheLocked(hash);
+    }
+    CTxDB txdb;
+    return txdb.EraseBlockIndex(hash);
+}
+
 int GetMemIndexHeight(const char* caller,
                       const CBlockMemIndex* pmemIndex,
                       CTxDB* ptxdb)
@@ -552,6 +562,12 @@ bool CTxDB::TxnAbort()
     {
         pexploredb->TxnAbort();
     }
+    // The cache may hold block indices that were only written to the batch.
+    // They must not be read back, or written to disk later. The cache never
+    // holds the only copy of anything else, so just start over.
+    LOCK(cs_mapCache);
+    mapCache.clear();
+    setLookup.clear();
     return true;
 }
 
@@ -797,6 +813,11 @@ bool CTxDB::WriteBlockIndex(const CDiskBlockIndex& blockindex)
 bool CTxDB::ReadBlockIndex(const uint256& hash, CDiskBlockIndex& blockindex)
 {
     return Read(make_pair(string("blockindex"), hash), blockindex);
+}
+
+bool CTxDB::EraseBlockIndex(const uint256& hash)
+{
+    return Erase(make_pair(string("blockindex"), hash));
 }
 
 bool CTxDB::ReadHashBestChain(uint256& hashBestChain)

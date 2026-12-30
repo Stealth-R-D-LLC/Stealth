@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <iterator>
+#include <limits>
 
 #include "QPRegistry.hpp"
 
@@ -1644,9 +1645,10 @@ unsigned int QPRegistry::IncrementID()
 }
 
 
-bool QPRegistry::DockInactiveKeys(int64_t nMoneySupply)
+// nRounds > 1 docks for several rounds at once
+bool QPRegistry::DockInactiveKeys(int64_t nMoneySupply, unsigned int nRounds)
 {
-    int64_t nDockValue = nMoneySupply / DOCK_INACTIVE_FRACTION;
+    int64_t nDockValue = (nMoneySupply / DOCK_INACTIVE_FRACTION) * nRounds;
     bool fResult = true;
     map<CPubKey, int>::const_iterator it;
     for (it = mapActive.begin(); it != mapActive.end(); ++it)
@@ -1727,6 +1729,15 @@ bool QPRegistry::UpdateOnNewTimeInternal(unsigned int nTime,
 
     int nHeight = pindex->nHeight;
     int nFork = GetFork(nHeight);
+
+    // Slot times are 32 bit. Near the end of their range the slot end would
+    // wrap around to 0 and the loop below would never reach nTime.
+    const uint64_t nMargin = static_cast<uint64_t>(2 * QP_TARGET_SPACING) *
+                             (queue.Size() + mapStakers.size() + 1);
+    if (nTime + nMargin > std::numeric_limits<unsigned int>::max())
+    {
+        return error("UpdateOnNewTimeInternal(): time %u out of range", nTime);
+    }
 
     bool fWriteSnapshot = true;
     bool fEraseSnapshot = false;
@@ -1827,6 +1838,34 @@ bool QPRegistry::UpdateOnNewTimeInternal(unsigned int nTime,
         }
         while (queue.GetCurrentSlotEnd() < nTime)
         {
+            // After FORKFEELESS2, stakers aren't docked for misses past the
+            //    first new queue (see below), so from then on every queue is
+            //    a repeat of the one before: same seed, same stakers, no
+            //    power. By the 4th new queue nothing of the time before the
+            //    halt is left in the previous queue, the power rounds, or
+            //    the last block hashes, and the only changes per queue are
+            //    the round number, the queue start, and the docking of
+            //    inactive keys. Do these for all but the last whole queue
+            //    in one step, so that the work here does not depend on how
+            //    far nTime is ahead.
+            if ((nNewQueues >= 4) &&
+                (nFork >= XST_FORKFEELESS2) &&
+                (queue.GetCurrentSlot() == 0) &&
+                !fCurrentBlockWasProduced)
+            {
+                const unsigned int nWholeQueues =
+                    (nTime - queue.GetMinTime()) /
+                    (QP_TARGET_SPACING * queue.Size());
+                if (nWholeQueues > 1)
+                {
+                    const unsigned int nSkip = nWholeQueues - 1;
+                    DockInactiveKeys(pindex->nMoneySupply, nSkip);
+                    PurgeLowBalances(pindex->nMoneySupply);
+                    queue.SkipQueues(nSkip);
+                    nRound += nSkip;
+                    nNewQueues += nSkip;
+                }
+            }
             if (!fCurrentBlockWasProduced)
             {
                 // After FORKFEELESS2, don't dock stakers for blocks

@@ -346,6 +346,14 @@ bool QPQueue::IncrementSlot()
     return true;
 }
 
+// Moves the start of the queue ahead by nQueues whole queue lengths,
+// as if that many queues with the same stakers in the same order had passed.
+void QPQueue::SkipQueues(unsigned int nQueues)
+{
+    nSlotTime0 += nQueues * QP_TARGET_SPACING *
+                  static_cast<unsigned int>(vStakerIDs.size());
+}
+
 void QPQueue::Reset()
 {
     nCurrentSlot = 0;

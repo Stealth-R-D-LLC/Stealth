@@ -186,7 +186,12 @@ public:
     int64_t nTimeConnected;
     int nHeaderStart;
     unsigned int nMessageStart;
+    // For inbound peers, addr becomes the address that the peer claims in its
+    // version message. It can be anything, so don't use it to punish, and see
+    // IsAddrConfirmed() before relying on it.
     CAddress addr;
+    // address of the actual connection, never changes
+    const CNetAddr addrConnected;
     std::string addrName;
     CService addrLocal;
     // protocol version
@@ -241,7 +246,7 @@ public:
     CCriticalSection cs_inventory;
     std::multimap<int64_t, CInv> mapAskFor;
 
-    CNode(SOCKET hSocketIn, CAddress addrIn, std::string addrNameIn = "", bool fInboundIn=false) : vSend(SER_NETWORK,  INIT_PROTO_VERSION), vRecv(SER_NETWORK, INIT_PROTO_VERSION)
+    CNode(SOCKET hSocketIn, CAddress addrIn, std::string addrNameIn = "", bool fInboundIn=false) : vSend(SER_NETWORK,  INIT_PROTO_VERSION), vRecv(SER_NETWORK, INIT_PROTO_VERSION), addrConnected(addrIn)
     {
         nServices = 0;
         hSocket = hSocketIn;
@@ -719,6 +724,13 @@ public:
     static void ClearBanned(); // needed for unit testing
     static bool IsBanned(CNetAddr ip);
     bool Misbehaving(int howmuch); // 1 == a little, 100 == a lot
+
+    // False if addr is only a claim of the peer, which may really be elsewhere.
+    bool IsAddrConfirmed() const
+    {
+        return !fInbound || fVerified || ((CNetAddr) addr == addrConnected);
+    }
+
     int GetMisbehavior() const;
     void copyStats(CNodeStats &stats);
 };

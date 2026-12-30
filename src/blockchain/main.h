@@ -1572,7 +1572,12 @@ public:
                     bool fCheckQPoS=true) const;
     bool AcceptBlock(QPRegistry *pregistryTemp,
                      bool fIsMine=false,
-                     bool fIsBootstrap=false);
+                     bool fIsBootstrap=false,
+                     bool fFullyChecked=false);
+    // Checks the staker's signature, the slot, and the qPoS operations
+    // using the registry as of the block's parent.
+    bool CheckAgainstRegistry(const QPRegistry *pregistryPrev,
+                              CBlockMemIndex* pmemIndexPrev) const;
     // ppcoin: calculate total coin age spent in block
     bool GetCoinAge(uint64_t& nCoinAge) const;
     bool SignBlock(const CKeyStore& keystore, const QPRegistry *pregistry);
@@ -2401,6 +2406,7 @@ public:
 
     // cache for qPoS reward claiming transactions <tx hash, key>
     // CPubKey.IsCompressed() == true means it is a claim
+    // Only one claim per key is allowed in the mempool at once.
     std::map<uint256, CPubKey> mapClaims;
 
     // cache for staker registration aliases <tx hash, <alias>>
@@ -2446,6 +2452,7 @@ public:
     }
 
     int removeInvalidPurchases();
+    int removeInvalidClaims();
 
     bool addFeeless(const int nHeight, const uint256& txid);
     int removeOldFeeless();

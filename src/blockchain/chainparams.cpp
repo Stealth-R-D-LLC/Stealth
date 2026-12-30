@@ -134,6 +134,11 @@ ChainParams::ChainParams()
     MAX_STANDARD_TX_SIZE = MAX_BLOCK_SIZE_GEN / 5;
     MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE / 50;
     MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE / 100;
+    // limits for blocks held in memory until their parent arrives:
+    //    twice what a peer sends for one getblocks (GETBLOCKS_LIMIT), and
+    //    a total size, because each block can be up to MAX_BLOCK_SIZE
+    MAX_ORPHAN_BLOCKS = 4000;
+    MAX_ORPHAN_BLOCKS_SIZE = 64 * (uint64_t) MAX_BLOCK_SIZE;
     MAX_INV_SZ = 50000;
     MIN_TX_FEE = 1 * CENT;
     MIN_RELAY_TX_FEE = 1 * CENT;
@@ -276,6 +281,21 @@ ChainParams::ChainParams()
     // Feeless transactions reference a prior block in the best chain.
     // This block can be no more than the following depth:
     FEELESS_MAX_DEPTH = 24;
+
+    // The following are relay rules only. Block validation doesn't use them.
+    // Seconds: no feeless transactions are accepted or relayed while the best
+    // block is older than this.
+    FEELESS_MAX_BEST_AGE = 2 * 60;
+    // Seconds: the sender of a feeless transaction that is too deep is banned
+    // if the block it references is also older than this. Versions up to
+    // 3.5.2.0 relay up to 6 minutes behind, so this can go down to 5 or 6
+    // minutes once most nodes are updated.
+    FEELESS_BAN_AGE = 10 * 60;
+    // A reorganization makes feework insufficient on one of the branches, so
+    // each address may send this many such transactions per window (seconds)
+    // before it gets any points.
+    FEEWORK_MAX_INSUFFICIENT = 100;
+    FEEWORK_INSUFFICIENT_WINDOW = 10 * 60;
 
     // We reserve the last 4/5 block for money fee transactions,
     // so there is no way to spam blocks full with feeless transactions.

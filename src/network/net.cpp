@@ -528,13 +528,16 @@ void AddressCurrentlyConnected(const CService& addr)
     addrman.Connected(addr);
 }
 
+// The lookups by address skip peers whose address isn't confirmed. Otherwise an
+// inbound peer could claim the address of another node to keep this node from
+// connecting to it.
 CNode* FindNode(const CNetAddr& ip)
 {
     {
         LOCK(cs_vNodes);
         BOOST_FOREACH (CNode* pnode, vNodes)
         {
-            if ((CNetAddr) pnode->addr == ip)
+            if (pnode->IsAddrConfirmed() && ((CNetAddr) pnode->addr == ip))
             {
                 return (pnode);
             }
@@ -562,7 +565,7 @@ CNode* FindNode(const CService& addr)
         LOCK(cs_vNodes);
         BOOST_FOREACH (CNode* pnode, vNodes)
         {
-            if ((CService) pnode->addr == addr)
+            if (pnode->IsAddrConfirmed() && ((CService) pnode->addr == addr))
             {
                 return (pnode);
             }
@@ -814,7 +817,12 @@ extern CMedianFilter<int> cPeerBlockCounts;
 
 bool CNode::Misbehaving(int howmuch)
 {
-    if (addr.IsLocal())
+    // Many inbound peers can share a local or private address, for example those
+    // that come through Tor or a container gateway. Disconnect such a peer, but
+    // don't ban the address, because that would lock out the others too.
+    const bool fShared = fInbound && !addrConnected.IsRoutable();
+
+    if (!fInbound && addrConnected.IsLocal())
     {
         printf("Warning: Local node %s misbehaving (delta: %d)!\n",
                addrName.c_str(),
@@ -827,15 +835,17 @@ bool CNode::Misbehaving(int howmuch)
     {
         int64_t banTime = GetTime() +
                           GetArg("-bantime", (int64_t) chainParams.DEFAULT_BANTIME);
-        printf("Misbehaving: %s (%d -> %d) DISCONNECTING\n",
-               addr.ToString().c_str(),
+        printf("Misbehaving: %s (%d -> %d) DISCONNECTING%s\n",
+               addrConnected.ToString().c_str(),
                nMisbehavior - howmuch,
-               nMisbehavior);
+               nMisbehavior,
+               fShared ? " (not banned, address may be shared)" : "");
+        if (!fShared)
         {
             LOCK(cs_setBanned);
-            if (setBanned[addr] < banTime)
+            if (setBanned[addrConnected] < banTime)
             {
-                setBanned[addr] = banTime;
+                setBanned[addrConnected] = banTime;
             }
         }
         CloseSocketDisconnect();
@@ -848,7 +858,7 @@ bool CNode::Misbehaving(int howmuch)
     else
     {
         printf("Misbehaving: %s (%d -> %d)\n",
-               addr.ToString().c_str(),
+               addrConnected.ToString().c_str(),
                nMisbehavior - howmuch,
                nMisbehavior);
     }
@@ -1183,6 +1193,12 @@ void ThreadSocketHandler2(void* parg)
                             closesocket(hSocket);
                         }
                     }
+                }
+                else if (CNode::IsBanned(addr))
+                {
+                    printf("connection from %s dropped (banned)\n",
+                           addr.ToString().c_str());
+                    closesocket(hSocket);
                 }
                 else
                 {
@@ -2062,6 +2078,10 @@ void ThreadOpenAddedConnections2(void* parg)
             LOCK(cs_vNodes);
             BOOST_FOREACH (CNode* pnode, vNodes)
             {
+                if (!pnode->IsAddrConfirmed())
+                {
+                    continue;
+                }
                 for (vector<vector<CService>>::iterator it =
                          vservConnectAddresses.begin();
                      it != vservConnectAddresses.end();

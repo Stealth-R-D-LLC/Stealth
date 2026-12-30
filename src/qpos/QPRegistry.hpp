@@ -115,7 +115,7 @@ private:
     bool NftIsAvailableInternal(const std::string sCharKey,
                                 unsigned int& nIDRet) const;
 
-    bool DockInactiveKeys(int64_t nMoneySupply);
+    bool DockInactiveKeys(int64_t nMoneySupply, unsigned int nRounds=1);
     void PurgeLowBalances(int64_t nMoneySupply);
     bool NewQueue(unsigned int nTime0, const uint256 &prevHash);
     unsigned int IncrementID();

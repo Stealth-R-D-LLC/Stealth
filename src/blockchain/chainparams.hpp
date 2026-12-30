@@ -89,6 +89,8 @@ public:
     unsigned int MAX_STANDARD_TX_SIZE;
     unsigned int MAX_BLOCK_SIGOPS;
     unsigned int MAX_ORPHAN_TRANSACTIONS;
+    unsigned int MAX_ORPHAN_BLOCKS;
+    uint64_t MAX_ORPHAN_BLOCKS_SIZE;
     unsigned int MAX_INV_SZ;
     int64_t MIN_TX_FEE;
     int64_t MIN_RELAY_TX_FEE;
@@ -178,6 +180,10 @@ public:
     uint32_t FEEWORK_MAX_MCOST;
 
     int FEELESS_MAX_DEPTH;
+    int64_t FEELESS_MAX_BEST_AGE;
+    int64_t FEELESS_BAN_AGE;
+    int FEEWORK_MAX_INSUFFICIENT;
+    int64_t FEEWORK_INSUFFICIENT_WINDOW;
 
     uint64_t FEELESS_MAX_BLOCK_SIZE;
 

@@ -194,6 +194,7 @@ public:
     bool AddToWallet(const CWalletTx& wtxIn);
     bool AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pblock, bool fUpdate = false, bool fFindBlock = false);
     bool EraseFromWallet(uint256 hash);
+    void ReleaseInputs(const CTransaction& tx);
     void WalletUpdateSpent(const CTransaction& prevout, bool fBlock = false);
     int ScanForWalletTransactions(CBlockMemIndex* pmemIndexStart, bool fUpdate = false);
     int ScanForWalletTransaction(const uint256& hashTx);

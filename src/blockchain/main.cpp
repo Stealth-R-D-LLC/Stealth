@@ -537,9 +537,11 @@ bool RewindRegistry(CTxDB &txdb,
         CDiskBlockIndex diskIndex;
         ReadDiskBlockIndex("RewindRegistry", pmemIndex, diskIndex, &txdb);
 
+        // This may be a side branch, so bad ops must not end the process.
         if (!pregistry->UpdateOnNewBlock(&diskIndex,
                                          nSnapshotType,
-                                         fDebugQPoS))
+                                         fDebugQPoS,
+                                         true))
         {
             // this should rarely happen, if at all
             printf("RewindRegistry(): TSRH couldn't update on %s, can't replay registry\n",
@@ -680,6 +682,36 @@ int64_t GetMinOutputAmount(int nHeight)
 // CTransaction and CTxIndex
 //
 
+// True if the transaction is in a block of the main chain. This depends on
+// which block this node is at. Always true before the rule applies.
+static bool IsSignatoryInputConfirmed(const uint256& hashTx)
+{
+    if (GetFork(pindexBest->nHeight) < XST_FORKQPOSB)
+    {
+        return true;
+    }
+    CTransaction tx;
+    uint256 hashBlock = 0;
+    unsigned int nTimeBlock;
+    if (!GetTransaction(hashTx, tx, hashBlock, nTimeBlock))
+    {
+        // input transaction unknown
+        return false;
+    }
+    if (hashBlock == 0)
+    {
+        // block of input transaction unknown
+        return false;
+    }
+    CMapBlockIndex::iterator mi = mapBlockIndex.find(hashBlock);
+    if ((mi == mapBlockIndex.end()) || !(*mi).second)
+    {
+        // block containing input transaction not in block index
+        return false;
+    }
+    return (*mi).second->IsInMainChain();
+}
+
 // empty keyRet on return means the input may be good, but can't get key
 // can only get signatory (compressed pubkey) from PUBKEY/HASH and CLAIM
 bool CTransaction::GetSignatory(const MapPrevTx &mapInputs,
@@ -695,49 +727,11 @@ bool CTransaction::GetSignatory(const MapPrevTx &mapInputs,
 
     CTxIn input = vin[idx];
 
-    if (GetFork(pindexBest->nHeight) >= XST_FORKQPOSB)
+    // the input should be in the main chain so that the registry isn't
+    // changed, leaving the input with an obsolete signatory
+    if (!IsSignatoryInputConfirmed(input.prevout.hash))
     {
-        // the input should be in the main chain so that the registry isn't
-        // changed, leaving the input with an obsolete signatory
-        CTransaction tx;
-        uint256 hashBlock = 0;
-        unsigned int nTimeBlock;
-        if (GetTransaction(input.prevout.hash, tx, hashBlock, nTimeBlock))
-        {
-            if (hashBlock == 0)
-            {
-                // block of input transaction unknown
-                return false;
-            }
-            CMapBlockIndex::iterator mi = mapBlockIndex.find(hashBlock);
-            if (mi != mapBlockIndex.end())
-            {
-                if ((*mi).second)
-                {
-                    CBlockMemIndex* pmemIndex = (*mi).second;
-                    if (!pmemIndex->IsInMainChain())
-                    {
-                        // block containing input transaction not in main chain
-                        return false;
-                    }
-                }
-                else
-                {
-                    // block index is null for input transaction
-                    return false;
-                }
-            }
-            else
-            {
-                // block containing input transaction not in block index
-                return false;
-            }
-        }
-        else
-        {
-            // input transaction unknown
-            return false;
-        }
+        return false;
     }
 
     CTxOut prevout = GetOutputFor(input, mapInputs);
@@ -900,7 +894,8 @@ bool CTransaction::CheckPurchases(const QPRegistry *pregistry,
         if (nFork < XST_FORKPURCHASE)
         {
             // too soon to purchase
-            return DoS(100, error("CheckPurchase() : too soon"));
+            // No DoS: this node may simply be behind.
+            return error("CheckPurchase() : too soon");
         }
         if (txout.nValue != 0)
         {
@@ -928,16 +923,19 @@ bool CTransaction::CheckPurchases(const QPRegistry *pregistry,
             // malformed PURCHASE4
             return DoS(100, error("CheckPurchase() : malformed 4"));
         }
+        // The price and the available names and NFTs depend on which block
+        // this node is at, so two honest nodes a block apart can disagree.
+        // Refuse the purchase, but don't hold it against the sender.
         // disallowing more than 2x price removes any chance of overflow
         if (purchase.value < nStakerPrice)
         {
             // too little paid for registration
-            return DoS(100, error("CheckPurchase() : too little paid"));
+            return error("CheckPurchase() : too little paid");
         }
         if (purchase.value > (nStakerPrice * 2))
         {
             // excessive amount paid for registration
-            return DoS(20, error("CheckPurchase() : too much paid"));
+            return error("CheckPurchase() : too much paid");
         }
         if (purchase.pcm > 100000)
         {
@@ -951,7 +949,12 @@ bool CTransaction::CheckPurchases(const QPRegistry *pregistry,
         {
             if (!pregistry->NftIsAvailable(purchase.nft, sLC))
             {
-               return DoS(100, error("CheckPurchase() : NFT unavailable"));
+                if (mapNfts.count(purchase.nft) == 0)
+                {
+                    return DoS(100, error("CheckPurchase() : no such NFT"));
+                }
+                // taken, at least as far as this node knows
+                return error("CheckPurchase() : NFT unavailable");
             }
             purchase.alias = mapNfts[purchase.nft].strNickname;
         }
@@ -962,7 +965,7 @@ bool CTransaction::CheckPurchases(const QPRegistry *pregistry,
                 string sCharKey;
                 if (!pregistry->NftIsAvailable(purchase.nft, sCharKey))
                 {
-                    return DoS(100, error("CheckPurchase() : NFT unavailable"));
+                    return error("CheckPurchase() : NFT unavailable");
                 }
                 if (sCharKey != sLC)
                 {
@@ -975,7 +978,11 @@ bool CTransaction::CheckPurchases(const QPRegistry *pregistry,
         else
         {
             // alias is not valid or is taken (should have checked)
-            return DoS(100, error("CheckPurchase() : alias unavailable"));
+            if (!AliasIsValid(purchase.alias))
+            {
+                return DoS(100, error("CheckPurchase() : invalid alias"));
+            }
+            return error("CheckPurchase() : alias unavailable");
         }
 
         if (mapRet.count(sLC) > 0)
@@ -996,6 +1003,9 @@ bool CTransaction::CheckPurchases(const QPRegistry *pregistry,
 // enforces that owner change is last, if there are multiple changes
 // vout order determines sequence of key changes
 // return pair is <staker ID, vector of setkeys>
+// Whether a staker is qualified, and which keys it has, depends on which block
+// this node is at, so two honest nodes a block apart can disagree. Failing
+// those checks is not held against the sender (no DoS).
 bool CTransaction::CheckSetKeys(const QPRegistry *pregistry,
                                 const MapPrevTx &mapInputs,
                                 vector<qpos_setkey> &vRet) const
@@ -1026,7 +1036,7 @@ bool CTransaction::CheckSetKeys(const QPRegistry *pregistry,
         if (nFork < XST_FORKPURCHASE)
         {
             // too soon to setkeys
-            return DoS(100, error("CheckSetKeys() : too soon"));
+            return error("CheckSetKeys() : too soon");
         }
         if (txout.nValue != 0)
         {
@@ -1074,7 +1084,7 @@ bool CTransaction::CheckSetKeys(const QPRegistry *pregistry,
             {
                 // disqualified stakers get purged before key
                 // changes would have any effect
-                return DoS(100, error("CheckSetKeys() : disqualified"));
+                return error("CheckSetKeys() : disqualified");
             }
             nStakerID = setkey.id;
         }
@@ -1097,7 +1107,7 @@ bool CTransaction::CheckSetKeys(const QPRegistry *pregistry,
         if (!ValidateSignatory(pregistry, mapInputs, 0, nStakerID, QPKEY_OWNER))
         {
             // signatory doesn't own staker
-            return DoS(100, error("CheckSetKeys() : sig not owner"));
+            return error("CheckSetKeys() : sig not owner");
         }
     }
     else
@@ -1106,7 +1116,7 @@ bool CTransaction::CheckSetKeys(const QPRegistry *pregistry,
         if (!ValidateSignatory(pregistry, mapInputs, 0, nStakerID, QPKEY_OM))
         {
             // signatory isn't staker or manager
-            return DoS(100, error("CheckSetKeys() : sig not owner or manager"));
+            return error("CheckSetKeys() : sig not owner or manager");
         }
     }
     return true;
@@ -1115,6 +1125,9 @@ bool CTransaction::CheckSetKeys(const QPRegistry *pregistry,
 // this does a full check: depends on the state of the registry
 // only one state change per tx allowed because only one ID is allowed per tx
 // true return value and setstateRet.id == 0 may be a good tx, but not setstate
+// Whether a staker is qualified, and which keys it has, depends on which block
+// this node is at, so two honest nodes a block apart can disagree. Failing
+// those checks is not held against the sender (no DoS).
 bool CTransaction::CheckSetState(const QPRegistry *pregistry,
                                  const MapPrevTx &mapInputs,
                                  qpos_setstate &setstateRet) const
@@ -1142,7 +1155,7 @@ bool CTransaction::CheckSetState(const QPRegistry *pregistry,
         if (nFork < XST_FORKPURCHASE)
         {
             // too soon to set state
-            return DoS(100, error("CheckSetState() : too soon"));
+            return error("CheckSetState() : too soon");
         }
         if (vout[i].nValue != 0)
         {
@@ -1164,12 +1177,12 @@ bool CTransaction::CheckSetState(const QPRegistry *pregistry,
         if (!pregistry->IsQualifiedStaker(setstate.id))
         {
             // disallow setting state of disqualified stakers even if extant
-            return DoS(100, error("CheckSetState() : staker disqualified"));
+            return error("CheckSetState() : staker disqualified");
         }
         if (!ValidateSignatory(pregistry, mapInputs, 0, setstate.id, QPKEY_OMC))
         {
             // signatory doesn't own, manage, or control the staker
-            return DoS(100, error("CheckSetState() : sig not O/M/C"));
+            return error("CheckSetState() : sig not O/M/C");
         }
     }
     setstateRet.id = setstate.id;
@@ -1179,6 +1192,8 @@ bool CTransaction::CheckSetState(const QPRegistry *pregistry,
 
 // this does a full check: depends on the state of the registry
 // false return value means claim is malformed or illegal
+// The balance and the time of the last claim depend on which block this node is
+// at, so failing those checks is not held against the sender (no DoS).
 bool CTransaction::CheckClaim(const QPRegistry *pregistry,
                               const MapPrevTx &mapInputs,
                               qpos_claim &claimRet) const
@@ -1221,7 +1236,7 @@ bool CTransaction::CheckClaim(const QPRegistry *pregistry,
     if ((!fTestNet) && (GetFork(nBestHeight - QP_BLOCKS_PER_DAY) < XST_FORKQPOS))
     {
         // too soon to claim
-        return DoS(100, error("CheckClaim() : too soon for claim"));
+        return error("CheckClaim() : too soon for claim");
     }
 
     ExtractClaim(vSolutions.front(), claimRet);
@@ -1235,11 +1250,16 @@ bool CTransaction::CheckClaim(const QPRegistry *pregistry,
     if (!pregistry->CanClaim(claimRet.key, claimRet.value))
     {
         // account owner (key) cannot claim this amount
-        return DoS(100, error("CheckClaim() : illegal amount"));
+        return error("CheckClaim() : illegal amount");
     }
 
     if (!ValidateSignatory(mapInputs, 0, claimRet.key))
     {
+        if (!IsSignatoryInputConfirmed(vin[0].prevout.hash))
+        {
+            // No DoS: the sender may have the block with the input already.
+            return error("CheckClaim() : input not in main chain");
+        }
         // signatory doesn't own any registry ledger account
         return DoS(100, error("CheckClaim() : invalid signatory"));
     }
@@ -1252,6 +1272,9 @@ bool CTransaction::CheckClaim(const QPRegistry *pregistry,
 // does not allow setting the same key twice in a single transaction
 // vout order determines sequence of key changes
 // return is vector of setmetas
+// Whether a staker is qualified, and which keys it has, depends on which block
+// this node is at, so two honest nodes a block apart can disagree. Failing
+// those checks is not held against the sender (no DoS).
 bool CTransaction::CheckSetMetas(const QPRegistry *pregistry,
                                  const MapPrevTx &mapInputs,
                                  vector<qpos_setmeta> &vRet) const
@@ -1280,7 +1303,7 @@ bool CTransaction::CheckSetMetas(const QPRegistry *pregistry,
         if (nFork < XST_FORKPURCHASE)
         {
             // too soon to setkeys
-            return DoS(100, error("CheckSetMets() : too soon"));
+            return error("CheckSetMetas() : too soon");
         }
         if (txout.nValue != 0)
         {
@@ -1302,7 +1325,7 @@ bool CTransaction::CheckSetMetas(const QPRegistry *pregistry,
             {
                 // disqualified stakers get purged before key
                 // changes would have any effect
-                return DoS(100, error("CheckSetMetas() : not qualified"));
+                return error("CheckSetMetas() : not qualified");
             }
             nStakerID = setmeta.id;
         }
@@ -1337,7 +1360,7 @@ bool CTransaction::CheckSetMetas(const QPRegistry *pregistry,
             if (!ValidateSignatory(pregistry, mapInputs, 0, setmeta.id, fAuthorities))
             {
                 // signatory isn't authorized to set meta
-                return DoS(100, error("CheckSetMetas() : sig not authorized"));
+                return error("CheckSetMetas() : sig not authorized");
             }
             fCheckedSignatory = true;
         }
@@ -1456,7 +1479,7 @@ bool CTransaction::CheckQPoS(const QPRegistry *pregistryTemp,
             qpos_claim claim;
             if (!CheckClaim(pregistryTemp, mapInputs, claim))
             {
-                return DoS(100, error("CheckQPoS() : bad claim"));
+                return error("CheckQPoS() : bad claim");
             }
             map<CPubKey, vector<qpos_claim> >::const_iterator it;
             it = mapClaimsRet.find(claim.key);
@@ -1469,7 +1492,7 @@ bool CTransaction::CheckQPoS(const QPRegistry *pregistryTemp,
                 }
                 if (!pregistryTemp->CanClaim(claim.key, nTotal, nTime))
                 {
-                    return DoS(100, error("CheckQPoS() : invalid total claimed"));
+                    return error("CheckQPoS() : invalid total claimed");
                 }
             }
             mapClaimsRet[claim.key].push_back(claim);
@@ -2282,22 +2305,15 @@ bool CTransaction::CheckFeework(Feework &feework,
                diskIndex.nHeight,
                pmemIndexBlock->phashBlock->ToString().c_str());
         printf("%s\n", feework.ToString("   ").c_str());
-        if (pregistryMain->IsInReplayMode())
-        {
-            // don't bump the DoS when in replay
-            return error("CheckFeework() : future block %d\n", feework.height);
-        }
-        else
-        {
-            return DoS(34, error("CheckFeework() : unknown block %d",
-                                 feework.height));
-        }
+        // No DoS: an honest sender may simply be a block or more ahead.
+        return error("CheckFeework() : unknown block %d", feework.height);
     }
     if (fCheckDepth &&
         feework.height < (diskIndex.nHeight - chainParams.FEELESS_MAX_DEPTH))
     {
         feework.status = Feework::BLOCKTOODEEP;
-        return DoS(34, error("CheckFeework() : block is too deep"));
+        // No DoS: an honest sender may simply be a block or more behind.
+        return error("CheckFeework() : block is too deep");
     }
 
     const CBlockMemIndex* pmemIndexFeeworkBlock = pmemIndexBlock;
@@ -2374,15 +2390,129 @@ bool CTransaction::CheckFeework(Feework &feework,
     uint32_t mcost = GetFeeworkHardness(nBlockSize, mode, feework.bytes);
     if (!feework.Check(mcost))
     {
-        return DoS(100, error("CheckFeework() : insufficient feework"));
+        if (feework.IsInsufficient())
+        {
+            // No DoS here: the hash covers the hash of the referenced block,
+            // so the feework is fine if the sender is on another branch.
+            // ConnectInputs() adds the DoS if this is for a block, and
+            // the "tx" message handler limits how many a peer can send.
+            return error("CheckFeework() : insufficient feework");
+        }
+        return DoS(100, error("CheckFeework() : bad feework: %s",
+                              feework.GetStatus()));
     }
 
     return true;
 }
 
+//////////////////////////////////////////////////////////////////////////////
+//
+// Relay rules for feeless transactions
+//
+// These don't affect block validation. All of this is protected by cs_main.
+
+// Whether the latest call to CTxMemPool::accept() found insufficient feework
+static bool fInsufficientFeework = false;
+
+// Returns false if the last output isn't feework
+static bool GetFeeworkHeight(const CTransaction& tx, int& nHeightRet)
+{
+    if (tx.vout.empty())
+    {
+        return false;
+    }
+    txnouttype typetxo;
+    vector<valtype> vSolutions;
+    if (!Solver(tx.vout.back().scriptPubKey, typetxo, vSolutions) ||
+        (typetxo != TX_FEEWORK))
+    {
+        return false;
+    }
+    Feework feework;
+    feework.ExtractFeework(vSolutions.front());
+    nHeightRet = feework.height;
+    return true;
+}
+
+// If the best block is old, then either the chain has halted, or this node is
+// behind or has a bad clock. It can't judge the age of feework in any case.
+static bool IsBestBlockTooOldForFeeless()
+{
+    return (GetAdjustedTime() - (int64_t)pindexBest->nTime) >
+           chainParams.FEELESS_MAX_BEST_AGE;
+}
+
+static bool IsFeeworkTooDeep(int nFeeworkHeight)
+{
+    return nFeeworkHeight < (nBestHeight - chainParams.FEELESS_MAX_DEPTH);
+}
+
+// For feework that is too deep: true if no node with a good clock would still
+// relay it.
+static bool IsFeeworkLongOutdated(int nFeeworkHeight)
+{
+    const int nBlocks = chainParams.FEELESS_MAX_DEPTH + 1;
+    const int nHeight = max(nFeeworkHeight, 0);
+    CMapBlockLookup::const_iterator itBlock = mapBlockLookup.find(nHeight);
+    // the block that made the feework too deep
+    CMapBlockLookup::const_iterator itDeep =
+        mapBlockLookup.find(nHeight + nBlocks);
+    if ((itBlock == mapBlockLookup.end()) || (itDeep == mapBlockLookup.end()))
+    {
+        return false;
+    }
+    const int64_t nNow = GetAdjustedTime();
+    const int64_t nAge = nNow - GetMemIndexBlockTime("IsFeeworkLongOutdated",
+                                                     itBlock->second,
+                                                     nullptr);
+    const int64_t nAgeDeep = nNow -
+                             GetMemIndexBlockTime("IsFeeworkLongOutdated",
+                                                  itDeep->second,
+                                                  nullptr);
+    // The age of the block alone is not enough: after the chain halts for a
+    // while, a block from before the halt is old, but not deep yet, so honest
+    // nodes still relay feework for it. Without missed slots, the second
+    // condition is the same as the first.
+    return (nAge > chainParams.FEELESS_BAN_AGE) &&
+           (nAgeDeep > (chainParams.FEELESS_BAN_AGE -
+                        nBlocks * QP_TARGET_SPACING));
+}
+
+// Checked right before a transaction is handed to a peer, because it may have
+// been accepted a while ago. True if it is not feeless.
+static bool CanRelayFeework(const CTransaction& tx)
+{
+    int nFeeworkHeight;
+    if (!GetFeeworkHeight(tx, nFeeworkHeight))
+    {
+        return true;
+    }
+    return !IsBestBlockTooOldForFeeless() &&
+           !IsFeeworkTooDeep(nFeeworkHeight) &&
+           (nFeeworkHeight <= nBestHeight);
+}
+
+// Counts a transaction with insufficient feework from this peer. Returns
+// false if there were too many lately to be explained by a reorganization.
+// This is by IP address, so that reconnecting doesn't reset the count.
+static bool AllowInsufficientFeework(const CNode* pfrom)
+{
+    static map<CNetAddr, int> mapCounts;
+    static int64_t nWindowStart = 0;
+    const int64_t nNow = GetTime();
+    if ((nNow < nWindowStart) ||
+        (nNow >= (nWindowStart + chainParams.FEEWORK_INSUFFICIENT_WINDOW)))
+    {
+        mapCounts.clear();
+        nWindowStart = nNow;
+    }
+    return ++mapCounts[pfrom->addrConnected] <= chainParams.FEEWORK_MAX_INSUFFICIENT;
+}
+
 bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
                         bool fCheckInputs, bool* pfMissingInputs)
 {
+    fInsufficientFeework = false;
     if (pfMissingInputs)
     {
         *pfMissingInputs = false;
@@ -2428,6 +2558,34 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
         if (txdb.ContainsTx(hash))
         {
             return false;
+        }
+    }
+
+    // Relay rules for feeless transactions. Transactions that return from
+    // disconnected blocks (without fCheckInputs) are exempt.
+    int nFeeworkHeight;
+    if (fCheckInputs && GetFeeworkHeight(tx, nFeeworkHeight))
+    {
+        if (IsBestBlockTooOldForFeeless())
+        {
+            // Refuse it rather than keep it without relaying it, so that
+            // the wallet knows at once and can send again later.
+            return error("CTxMemPool::accept() : no feeless tx allowed, "
+                            "best block is too old\n  %s",
+                         hash.ToString().c_str());
+        }
+        if (IsFeeworkTooDeep(nFeeworkHeight))
+        {
+            if (IsFeeworkLongOutdated(nFeeworkHeight))
+            {
+                return tx.DoS(100,
+                              error("CTxMemPool::accept() : "
+                                       "feework is long outdated\n  %s",
+                                    hash.ToString().c_str()));
+            }
+            // No DoS: an honest sender may simply be a block or more behind.
+            return error("CTxMemPool::accept() : feework is too deep\n  %s",
+                         hash.ToString().c_str());
         }
     }
 
@@ -2478,6 +2636,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
     // The all-v-all check would be expensive, but registrations are
     // expensive so they shouldn't cause a non-trivial burden here.
     int64_t nValuePurchases = 0;
+    vector<string> vNames;
     map<string, qpos_purchase> mapNames;
     uint32_t N = static_cast<uint32_t>(
                     pregistryMain->GetNumberQualified());
@@ -2512,14 +2671,13 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
             }
         }
 
-        vector<string> vNames;
         map<string, qpos_purchase>::const_iterator kt;
         for (kt = mapNames.begin(); kt != mapNames.end(); ++kt)
         {
             vNames.push_back(kt->first);
             nValuePurchases += kt->second.value;
         }
-        mapRegistrations[hash] = vNames;
+        // The names are reserved below, once the tx is accepted.
     }
 
     MapPrevTx mapInputs;
@@ -2646,17 +2804,25 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
                                         "%" PRId64 " < %" PRId64,
                                     hash.ToString().c_str(), nFees, txMinFee));
             case Feework::INSUFFICIENT:
-                return tx.DoS(100,
-                              error("CTxMemPool::accept(): "
-                                       "not enough feework\n  %s, "
-                                       "%" PRId64 " < %" PRId64 "\n%s",
-                                    hash.ToString().c_str(),
-                                    nFees, txMinFee,
-                                    feework.ToString("   ").c_str()));
-            case Feework::BLOCKUNKNOWN:
-                // DoS already applied in CheckFeework()
+                fInsufficientFeework = true;
                 return error("CTxMemPool::accept(): "
-                                "unknown block\n  %s\n%s\n",
+                                "not enough feework\n  %s, "
+                                "%" PRId64 " < %" PRId64 "\n%s",
+                             hash.ToString().c_str(),
+                             nFees, txMinFee,
+                             feework.ToString("   ").c_str());
+            // The following depend on which block this node is at, so two
+            // honest nodes a block apart can disagree. Refuse the tx, but
+            // don't hold it against the sender. All of these are found
+            // before the feework hash and the signatures are checked, so
+            // refusing costs little.
+            case Feework::BLOCKUNKNOWN:
+            case Feework::BLOCKTOODEEP:
+            case Feework::INPUTERROR:
+            case Feework::INPUTNOTMAIN:
+                return error("CTxMemPool::accept(): "
+                                "feework not valid at height %d\n  %s\n%s\n",
+                             nBestHeight,
                              hash.ToString().c_str(),
                              feework.ToString("   ").c_str());
             default:
@@ -2690,6 +2856,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
                               pmemIndexBest, false, false, flags,
                               nValuePurchases, claim.value, feework))
         {
+            fInsufficientFeework = feework.IsInsufficient();
             return error("CTxMemPool::accept() : ConnectInputs failed %s",
                          hash.ToString().c_str());
         }
@@ -2701,6 +2868,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
     {
         if (!tx.CheckFeework(feework, false, bfrFeeworkValidator, pmemIndexBest))
         {
+            fInsufficientFeework = feework.IsInsufficient();
             return error("CTxMemPool::accept() : feework rejected");
         }
     }
@@ -2715,6 +2883,14 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
             remove(*ptxOld);
         }
         addUnchecked(hash, tx);
+        if (!vNames.empty())
+        {
+            mapRegistrations[hash] = vNames;
+        }
+        if (claim.value > 0)
+        {
+            mapClaims[hash] = claim.key;
+        }
         if (feework.IsOK())
         {
             mempool.addFeeless(feework.height, hash);
@@ -2810,6 +2986,9 @@ void CTxMemPool::clear()
     LOCK(cs);
     mapTx.clear();
     mapNextTx.clear();
+    mapClaims.clear();
+    mapRegistrations.clear();
+    mapFeeless.clear();
     ++nTransactionsUpdated;
 }
 
@@ -2869,6 +3048,42 @@ int CTxMemPool::removeInvalidPurchases()
         }
     }
     return setToRemove.size();
+}
+
+// Removes claims that the registry no longer allows, e.g. because another
+// claim for the same key got into a block. Claims don't conflict by inputs, so
+// otherwise such a claim would stay and keep out later claims for its key.
+int CTxMemPool::removeInvalidClaims()
+{
+    LOCK(cs);
+    vector<uint256> vToRemove;
+    map<uint256, CPubKey>::const_iterator it;
+    for (it = mapClaims.begin(); it != mapClaims.end(); ++it)
+    {
+        map<uint256, CTransaction>::const_iterator mi = mapTx.find(it->first);
+        // GetClaimIn() is the value of the only claim
+        if ((mi == mapTx.end()) ||
+            !pregistryMain->CanClaim(it->second, mi->second.GetClaimIn()))
+        {
+            vToRemove.push_back(it->first);
+        }
+    }
+    BOOST_FOREACH(const uint256& txid, vToRemove)
+    {
+        if (exists(txid))
+        {
+            // copy, because remove() deletes the original
+            const CTransaction tx = mapTx[txid];
+            remove(tx, true);
+        }
+        mapClaims.erase(txid);
+        if (fDebugQPoS)
+        {
+            printf("CTxMempool::removeInvalidClaims():\n  %s\n",
+                   txid.GetHex().c_str());
+        }
+    }
+    return vToRemove.size();
 }
 
 bool CTxMemPool::addFeeless(const int nHeight, const uint256& txid)
@@ -3131,6 +3346,167 @@ bool CBlock::ReadFromDisk(const CBlockMemIndex* pmemIndex,
     return ReadFromDisk(&diskIndex, fReadTransactions);
 }
 
+
+// Total serialized size of the blocks in mapOrphanBlocks
+static uint64_t nOrphanBlocksSize = 0;
+
+static void AddOrphanBlock(const uint256& hash, CBlock* pblock)
+{
+    if (!mapOrphanBlocks.insert(make_pair(hash, pblock)).second)
+    {
+        delete pblock;
+        return;
+    }
+    mapOrphanBlocksByPrev.insert(make_pair(pblock->hashPrevBlock, pblock));
+    nOrphanBlocksSize += ::GetSerializeSize(*pblock,
+                                            SER_NETWORK,
+                                            PROTOCOL_VERSION);
+}
+
+// Removes the block from all orphan block containers and deletes it.
+static void EraseOrphanBlock(const uint256& hash)
+{
+    map<uint256, CBlock*>::iterator it = mapOrphanBlocks.find(hash);
+    if (it == mapOrphanBlocks.end())
+    {
+        return;
+    }
+    CBlock* pblock = it->second;
+    typedef multimap<uint256, CBlock*>::iterator ByPrevIterator;
+    pair<ByPrevIterator, ByPrevIterator> range =
+        mapOrphanBlocksByPrev.equal_range(pblock->hashPrevBlock);
+    for (ByPrevIterator jt = range.first; jt != range.second; ++jt)
+    {
+        if (jt->second == pblock)
+        {
+            mapOrphanBlocksByPrev.erase(jt);
+            break;
+        }
+    }
+    setStakeSeenOrphan.erase(pblock->GetProofOfStake());
+    nOrphanBlocksSize -= ::GetSerializeSize(*pblock,
+                                            SER_NETWORK,
+                                            PROTOCOL_VERSION);
+    mapOrphanBlocks.erase(it);
+    delete pblock;
+}
+
+// True if the block is held until its parent arrives. If the parent is in the
+// index already, then the block should be processed when it is sent again.
+static bool IsWaitingOrphanBlock(const uint256& hash)
+{
+    map<uint256, CBlock*>::const_iterator it = mapOrphanBlocks.find(hash);
+    return (it != mapOrphanBlocks.end()) &&
+           (mapBlockIndex.count(it->second->hashPrevBlock) == 0);
+}
+
+// Evicts random orphan blocks until they are within the limits given.
+// An evicted block that is needed gets requested again.
+unsigned int LimitOrphanBlocks(unsigned int nMaxBlocks, uint64_t nMaxSize)
+{
+    unsigned int nEvicted = 0;
+    while (!mapOrphanBlocks.empty() &&
+           ((mapOrphanBlocks.size() > nMaxBlocks) ||
+            (nOrphanBlocksSize > nMaxSize)))
+    {
+        map<uint256, CBlock*>::iterator it =
+            mapOrphanBlocks.lower_bound(GetRandHash());
+        if (it == mapOrphanBlocks.end())
+        {
+            it = mapOrphanBlocks.begin();
+        }
+        EraseOrphanBlock(uint256(it->first));
+        ++nEvicted;
+    }
+    return nEvicted;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+//
+// Bad copies of blocks
+//
+// The block hash does not cover the scriptSigs, because txids leave them out.
+// So a block that fails to connect may be a damaged copy of a good block with
+// the same hash. The failure of a copy must not keep the good one out.
+//
+// All of this is protected by cs_main.
+
+// Blocks that are in the index, but whose stored copy could not be read or
+// connected, so that another copy is wanted.
+static set<uint256> setBlocksWanted;
+static const unsigned int MAX_BLOCKS_WANTED = 1000;
+
+// Hashes of the full contents (with signatures) of copies proven invalid
+static set<uint256> setBadBlockCopies;
+static deque<uint256> vBadBlockCopies;
+static const unsigned int MAX_BAD_BLOCK_COPIES = 5000;
+
+// The block that failed in the latest call to SetBestChain(), if any
+static CBlockMemIndex* pmemIndexConnectFailed = NULL;
+
+// Block to request from the peer that is being served, if not 0
+static uint256 hashAskForCopy = 0;
+
+static uint256 GetBlockCopyHash(const CBlock& block)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << block;
+    return Hash(ss.begin(), ss.end());
+}
+
+static bool IsBadBlockCopy(const CBlock& block)
+{
+    return !setBadBlockCopies.empty() &&
+           (setBadBlockCopies.count(GetBlockCopyHash(block)) != 0);
+}
+
+// Called when the stored copy of a block can't be read or connected.
+static void BlockCopyFailed(CBlockMemIndex* pmemIndex,
+                            const CBlock* pblock = NULL)
+{
+    pmemIndexConnectFailed = pmemIndex;
+    hashAskForCopy = pmemIndex->GetBlockHash();
+    if (setBlocksWanted.size() >= MAX_BLOCKS_WANTED)
+    {
+        setBlocksWanted.erase(setBlocksWanted.begin());
+    }
+    setBlocksWanted.insert(hashAskForCopy);
+
+    // Remember only copies that are proven invalid. Other failures can have
+    // local causes, and then the same copy may be fine the next time.
+    if (pblock && pblock->nDoS)
+    {
+        uint256 hashCopy = GetBlockCopyHash(*pblock);
+        if (setBadBlockCopies.insert(hashCopy).second)
+        {
+            vBadBlockCopies.push_back(hashCopy);
+            if (vBadBlockCopies.size() > MAX_BAD_BLOCK_COPIES)
+            {
+                setBadBlockCopies.erase(vBadBlockCopies.front());
+                vBadBlockCopies.pop_front();
+            }
+        }
+    }
+}
+
+// True if a new copy may replace the stored one of a block in the index
+static bool CanReplaceBlockCopy(const CBlockMemIndex* pmemIndex)
+{
+    return !pmemIndex->IsInMainChain() &&
+           ((pmemIndex->pprev && (pmemIndex->pprev == pmemIndexBest)) ||
+            (setBlocksWanted.count(pmemIndex->GetBlockHash()) != 0));
+}
+
+// Requests a good copy of a block that failed to connect while handling
+// a message of this peer.
+static void AskForBlockCopy(CNode* pfrom)
+{
+    if (pfrom && (hashAskForCopy != 0))
+    {
+        pfrom->AskFor(CInv(MSG_BLOCK, hashAskForCopy));
+    }
+    hashAskForCopy = 0;
+}
 
 uint256 static GetOrphanRoot(const CBlock* pblock)
 {
@@ -4034,12 +4410,15 @@ bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex)
         CDiskBlockIndex diskIndexPrev;
         ReadDiskBlockIndex("CBlock::DisconnectBlock",
                            pindex->pprev,
-                           diskIndexPrev);
+                           diskIndexPrev,
+                           &txdb);
         diskIndexPrev.hashNext = 0;
+        // This must be part of the transaction. Otherwise the main chain
+        // stays cut on disk if the reorganization fails and is aborted.
         if (!WriteDiskBlockIndex("CBlock::DisconnectBlock",
                                  pindex->pprev,
                                  diskIndexPrev,
-                                 nullptr,
+                                 &txdb,
                                  false))
         {
             return error("DisconnectBlock() : WriteDiskBlockIndex failed");
@@ -4247,7 +4626,9 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockMemIndex* pmemIndex,
                                   flags, nTxValuePurchases, claim.value,
                                   feework, true))
             {
-                return false;
+                // Peers only relay blocks they connected themselves, so
+                // whoever sent a block with an invalid tx is to blame.
+                return tx.nDoS ? DoS(min(tx.nDoS, 100), false) : false;
             }
         }
 
@@ -4491,13 +4872,16 @@ bool static Reorganize(CTxDB& txdb,
     }
     CBlockMemIndex *pmemIndexFork;
     CBlockMemIndex *pmemIndexCurrent;
-    RewindRegistry(txdb,
-                   pregistryTemp.get(),
-                   pfork,
-                   pfork,
-                   QPRegistry::ALL_SNAPS,
-                   pmemIndexFork,
-                   pmemIndexCurrent);
+    if (!RewindRegistry(txdb,
+                        pregistryTemp.get(),
+                        pfork,
+                        pfork,
+                        QPRegistry::ALL_SNAPS,
+                        pmemIndexFork,
+                        pmemIndexCurrent))
+    {
+        return error("Reorganize() : could not rewind registry to fork");
+    }
 
     // Connect longer branch from bottom up
     vector<CTransaction> vDelete;
@@ -4507,12 +4891,14 @@ bool static Reorganize(CTxDB& txdb,
         CBlock block;
         if (!block.ReadFromDisk(pmemIndex))
         {
+            BlockCopyFailed(pmemIndex);
             return error("Reorganize() : ReadFromDisk for connect failed");
         }
 
         if (!block.ConnectBlock(txdb, pmemIndex, pregistryTemp.get()))
         {
             // Invalid block
+            BlockCopyFailed(pmemIndex, &block);
             return error("Reorganize() : ConnectBlock %s failed",
                          pmemIndex->GetBlockHash().ToString().c_str());
         }
@@ -4528,6 +4914,7 @@ bool static Reorganize(CTxDB& txdb,
 
         if (!pregistryTemp->UpdateOnNewBlock(&diskIndex,
                                              QPRegistry::ALL_SNAPS,
+                                             true,
                                              true))
         {
             return error("Reorganize() : Update to %s failed",
@@ -4610,10 +4997,14 @@ bool CBlock::SetBestChainInner(CTxDB& txdb,
     uint256 hash = GetHash();
 
     // Adding to current best branch
-    if (!ConnectBlock(txdb, pmemIndexNew, pregistryTemp) ||
-        !txdb.WriteHashBestChain(hash))
+    bool fConnected = ConnectBlock(txdb, pmemIndexNew, pregistryTemp);
+    if (!fConnected || !txdb.WriteHashBestChain(hash))
     {
         txdb.TxnAbort();
+        if (!fConnected)
+        {
+            BlockCopyFailed(pmemIndexNew, this);
+        }
         InvalidChainFound(txdb, pmemIndexNew);
         return false;
     }
@@ -4658,6 +5049,8 @@ bool CBlock::SetBestChain(CTxDB& txdb,
     static const uint256 GENESIS_HASH = fTestNet ?
                              chainParams.hashGenesisBlockTestNet :
                              hashGenesisBlock;
+
+    pmemIndexConnectFailed = NULL;
 
     if (pmemIndexNewBest == nullptr)
     {
@@ -4821,6 +5214,7 @@ bool CBlock::SetBestChain(CTxDB& txdb,
             CBlock block;
             if (!block.ReadFromDisk(pmemIndex))
             {
+                BlockCopyFailed(pmemIndex);
                 printf("SetBestChain() : ReadFromDisk failed\n");
                 break;
             }
@@ -5051,6 +5445,38 @@ bool CBlock::GetCoinAge(uint64_t& nCoinAge) const
     return true;
 }
 
+// Undoes the changes AddToBlockIndex() made to the index for a block that
+// could not be added to the chain. If the block was in the index before
+// (pindexOld is not null), then it gets back its old entry.
+static void RevertBlockIndex(CBlockMemIndex* pmemIndex,
+                             CDiskBlockIndex* pindexOld)
+{
+    const uint256 hash = pmemIndex->GetBlockHash();
+    if (pindexOld)
+    {
+        pmemIndex->nFile = pindexOld->nFile;
+        pmemIndex->nBlockPos = pindexOld->nBlockPos;
+        WriteDiskBlockIndex("RevertBlockIndex", pmemIndex, *pindexOld);
+        return;
+    }
+    CDiskBlockIndex diskIndex;
+    ReadDiskBlockIndex("RevertBlockIndex", pmemIndex, diskIndex);
+    if (diskIndex.IsProofOfStake())
+    {
+        setStakeSeen.erase(
+            make_pair(diskIndex.prevoutStake, diskIndex.nStakeTime));
+    }
+    EraseDiskBlockIndex(hash);
+    setBlocksWanted.erase(hash);
+    if (pmemIndexConnectFailed == pmemIndex)
+    {
+        pmemIndexConnectFailed = NULL;
+    }
+    // Nothing refers to the block yet, as it was only just added.
+    mapBlockIndex.erase(hash);
+    delete pmemIndex;
+}
+
 bool CBlock::AddToBlockIndex(unsigned int nFile,
                              unsigned int nBlockPos,
                              const uint256& hashProof,
@@ -5063,10 +5489,19 @@ bool CBlock::AddToBlockIndex(unsigned int nFile,
         printf("AddToBlockIndex(): adding\n  %s\n", hash.ToString().c_str());
     }
 
-    if (mapBlockIndex.count(hash))
+    CBlockMemIndex* pmemIndexOld = NULL;
+    AUTO_PTR<CDiskBlockIndex> pdiskIndexOld;
+    CMapBlockIndex::iterator miOld = mapBlockIndex.find(hash);
+    if (miOld != mapBlockIndex.end())
     {
-        return error("AddToBlockIndex() already exists:\n  %s",
-                     hash.ToString().c_str());
+        pmemIndexOld = miOld->second;
+        if (!CanReplaceBlockCopy(pmemIndexOld))
+        {
+            return error("AddToBlockIndex() already exists:\n  %s",
+                         hash.ToString().c_str());
+        }
+        pdiskIndexOld.reset(new CDiskBlockIndex());
+        ReadDiskBlockIndex("AddToBlockIndex", pmemIndexOld, *pdiskIndexOld);
     }
 
     CBlockIndex indexNew(nFile, nBlockPos, *this);
@@ -5128,11 +5563,23 @@ bool CBlock::AddToBlockIndex(unsigned int nFile,
     indexNew.nPicoPower = pregistryTemp->GetPicoPower();
 
     // Add to mapBlockIndex
-    CBlockMemIndex* pmemIndexNew = new CBlockMemIndex(&indexNew);
-    CMapBlockIndex::iterator
-        mi = mapBlockIndex.insert(make_pair(hash, pmemIndexNew)).first;
-
-    pmemIndexNew->phashBlock = &((*mi).first);
+    CBlockMemIndex* pmemIndexNew;
+    if (pmemIndexOld)
+    {
+        // Keep the entry, because other blocks may point to it.
+        // It only gets the position of the new copy.
+        pmemIndexNew = pmemIndexOld;
+        pmemIndexNew->nFile = nFile;
+        pmemIndexNew->nBlockPos = nBlockPos;
+        setBlocksWanted.erase(hash);
+    }
+    else
+    {
+        pmemIndexNew = new CBlockMemIndex(&indexNew);
+        CMapBlockIndex::iterator
+            mi = mapBlockIndex.insert(make_pair(hash, pmemIndexNew)).first;
+        pmemIndexNew->phashBlock = &((*mi).first);
+    }
     indexNew.phashBlock = pmemIndexNew->phashBlock;
 
     if (indexNew.IsProofOfStake())
@@ -5172,8 +5619,10 @@ bool CBlock::AddToBlockIndex(unsigned int nFile,
                                                    QPRegistry::ALL_SNAPS;
         if (!pregistryTempTemp->UpdateOnNewBlock(&diskIndexNew,
                                                  nSnapType,
-                                                 fDebugQPoS))
+                                                 fDebugQPoS,
+                                                 true))
         {
+            RevertBlockIndex(pmemIndexNew, pdiskIndexOld.get());
             return error("AddToBlockIndex() : registry couldn't update new block\n    %s",
                          hash.ToString().c_str());
         }
@@ -5182,6 +5631,12 @@ bool CBlock::AddToBlockIndex(unsigned int nFile,
         if (!SetBestChain(txdb, pmemIndexNew, pregistryTemp, fReorganized))
         {
             printf("AddToBlockIndex() : could not set best chain with block\n");
+            // If this copy of the block is what failed, then forget it.
+            // Otherwise a good copy would be taken as already known.
+            if (pmemIndexConnectFailed == pmemIndexNew)
+            {
+                RevertBlockIndex(pmemIndexNew, pdiskIndexOld.get());
+            }
             return false;
         }
 
@@ -5206,8 +5661,10 @@ bool CBlock::AddToBlockIndex(unsigned int nFile,
                                                    QPRegistry::ALL_SNAPS;
         if (!pregistryTemp->UpdateOnNewBlock(&diskIndexNew,
                                              nSnapType,
-                                             fDebugQPoS))
+                                             fDebugQPoS,
+                                             true))
         {
+            RevertBlockIndex(pmemIndexNew, pdiskIndexOld.get());
             return error("AddToBlockIndex() : registry couldn't update new block\n    %s",
                          hash.ToString().c_str());
         }
@@ -5265,14 +5722,40 @@ bool CBlock::CheckBlock(QPRegistry *pregistryTemp,
     }
 
     // Check block timestamp
+    bool fSigChecked = false;
     if ((nBlockFork >= XST_FORKQPOS) && fCheckQPoS)
     {
+        // Check everything that doesn't need the registry clock before
+        // advancing it to the time of the block. The delegate key does not
+        // depend on the clock.
+        if (!IsQuantumProofOfStake())
+        {
+            return DoS(100, error("CheckBlock() : block must be qPoS"));
+        }
+        if (fCheckSig)
+        {
+            if (!CheckBlockSignature(pregistryTemp))
+            {
+                return DoS(100, error("CheckBlock() : "
+                                      "bad qPoS block signature"));
+            }
+            fSigChecked = true;
+        }
         if (!pregistryTemp->IsInReplayMode())
         {
-            pregistryTemp->UpdateOnNewTime(nTime,
-                                           pindexBest,
-                                           QPRegistry::NO_SNAPS,
-                                           fDebugQPoS);
+            // TimestampIsValid() has the same test, but it comes too late
+            // to spare the registry from walking to a time in the future.
+            if (GetBlockTime() > GetAdjustedTime())
+            {
+                return error("CheckBlock() : qPoS block timestamp in future");
+            }
+            if (!pregistryTemp->UpdateOnNewTime(nTime,
+                                                pindexBest,
+                                                QPRegistry::NO_SNAPS,
+                                                fDebugQPoS))
+            {
+                return error("CheckBlock() : could not update registry time");
+            }
             if (!pregistryTemp->TimestampIsValid(nStakerID, nTime))
             {
                 printf("CheckBlock(): now=%" PRId64 ", "
@@ -5414,9 +5897,9 @@ bool CBlock::CheckBlock(QPRegistry *pregistryTemp,
             return DoS(100, error("CheckBlock() : bad proof-of-stake block signature"));
         }
     }
-    if (IsQuantumProofOfStake())
+    if (IsQuantumProofOfStake() && !fSigChecked)
     {
-        if (fCheckSig & !CheckBlockSignature(pregistryTemp))
+        if (fCheckSig && !CheckBlockSignature(pregistryTemp))
         {
             return DoS(100, error("CheckBlock() : bad qPoS block signature"));
         }
@@ -5578,21 +6061,82 @@ bool CBlock::CheckBlock(QPRegistry *pregistryTemp,
 
 
 
+static boost::filesystem::path BlockFilePath(unsigned int nFile);
+
+// Cuts a block that was just written, and that nothing refers to, off the
+// end of its block file.
+static void RemoveLastBlockFromDisk(unsigned int nFile,
+                                    long int nBlockPos,
+                                    unsigned int nBlockSize)
+{
+    // message start and size precede the block, see CBlock::WriteToDisk()
+    static const long int nPrefix = sizeof(pchMessageStart) +
+                                    sizeof(unsigned int);
+    try
+    {
+        const boost::filesystem::path path = BlockFilePath(nFile);
+        if ((nBlockPos < nPrefix) ||
+            (boost::filesystem::file_size(path) !=
+             (static_cast<uint64_t>(nBlockPos) + nBlockSize)))
+        {
+            printf("RemoveLastBlockFromDisk() : block is not last in file\n");
+            return;
+        }
+        boost::filesystem::resize_file(path, nBlockPos - nPrefix);
+    }
+    catch (const boost::filesystem::filesystem_error& e)
+    {
+        // harmless: it only wastes the space
+        printf("RemoveLastBlockFromDisk() : %s\n", e.what());
+    }
+}
+
+bool CBlock::CheckAgainstRegistry(const QPRegistry* pregistryPrev,
+                                  CBlockMemIndex* pmemIndexPrev) const
+{
+    if (!IsQuantumProofOfStake())
+    {
+        return DoS(100, error("CheckAgainstRegistry() : block must be qPoS"));
+    }
+    if (!CheckBlockSignature(pregistryPrev))
+    {
+        return DoS(100, error("CheckAgainstRegistry() : bad signature"));
+    }
+    // dry-run on a copy, just as AddToBlockIndex() updates the registry
+    uint256 hash = GetHash();
+    CBlock block = *this;
+    CBlockIndex index(0, 0, block);
+    index.pprev = pmemIndexPrev;
+    index.phashBlock = &hash;
+    AUTO_PTR<QPRegistry> pregistryCopy(new QPRegistry(pregistryPrev));
+    pregistryCopy->CheckSynced();
+    if (!pregistryCopy->UpdateOnNewBlock(&index,
+                                         QPRegistry::NO_SNAPS,
+                                         false,
+                                         true))
+    {
+        return error("CheckAgainstRegistry() : registry update failed");
+    }
+    return true;
+}
+
 bool CBlock::AcceptBlock(QPRegistry* pregistryTemp,
                          bool fIsMine,
-                         bool fIsBootstrap)
+                         bool fIsBootstrap,
+                         bool fFullyChecked)
 {
     int nFork = GetFork(nBestHeight + 1);
 
     // Check for duplicate
     uint256 hash = GetHash();
-    if (mapBlockIndex.count(hash))
+    CMapBlockIndex::iterator mi = mapBlockIndex.find(hash);
+    if ((mi != mapBlockIndex.end()) && !CanReplaceBlockCopy(mi->second))
     {
         return error("AcceptBlock() : block already in mapBlockIndex");
     }
 
     // Get prev block index
-    CMapBlockIndex::iterator mi = mapBlockIndex.find(hashPrevBlock);
+    mi = mapBlockIndex.find(hashPrevBlock);
     if (mi == mapBlockIndex.end())
     {
         return DoS(10, error("AcceptBlock() : prev block not found"));
@@ -5819,8 +6363,23 @@ bool CBlock::AcceptBlock(QPRegistry* pregistryTemp,
         }
     }
 
+    // Blocks beside the best chain, and those that waited for their parent,
+    // have only had the checks that don't need the registry. Now that the
+    // registry is at the parent, do the rest of what can be done without
+    // connecting the block, before anything is stored.
+    if (!fFullyChecked && (GetFork(nThisHeight) >= XST_FORKQPOS))
+    {
+        if (!CheckAgainstRegistry(pregistryTemp, pmemIndexPrev))
+        {
+            return error("AcceptBlock() : rejected by registry");
+        }
+    }
+
     // Write block to history file
-    if (!CheckDiskSpace(::GetSerializeSize(*this, SER_DISK, CLIENT_VERSION)))
+    const unsigned int nBlockSize = ::GetSerializeSize(*this,
+                                                       SER_DISK,
+                                                       CLIENT_VERSION);
+    if (!CheckDiskSpace(nBlockSize))
     {
         return error("AcceptBlock() : out of disk space");
     }
@@ -5833,6 +6392,14 @@ bool CBlock::AcceptBlock(QPRegistry* pregistryTemp,
 
     if (!AddToBlockIndex(nFile, nBlockPos, hashProof, pregistryTemp))
     {
+        // Don't let blocks that aren't in the index pile up on disk.
+        mi = mapBlockIndex.find(hash);
+        if ((mi == mapBlockIndex.end()) ||
+            (mi->second->nFile != nFile) ||
+            (mi->second->nBlockPos != nBlockPos))
+        {
+            RemoveLastBlockFromDisk(nFile, nBlockPos, nBlockSize);
+        }
         return error("AcceptBlock() : AddToBlockIndex failed");
     }
 
@@ -5905,6 +6472,75 @@ CBigNum CBlockIndex::GetBlockTrust(const QPRegistry* pregistry) const
 }
 
 
+// Accepts a block that waited for its parent. pregistryTemp is only changed
+// if the block is accepted, and is then as of the block (or as of the best
+// block if there was a reorganization). pmemIndexDeepestRewind is set to the
+// deepest block for which the registry had to be rewound.
+static bool AcceptOrphanBlock(CTxDB& txdb,
+                              CBlock* pblock,
+                              QPRegistry* pregistryTemp,
+                              CBlockMemIndex*& pmemIndexDeepestRewind,
+                              bool fIsMine,
+                              bool fIsBootstrap)
+{
+    const uint256 hash = pblock->GetHash();
+
+    // Work on a copy, so that the clock of the registry isn't moved by a
+    // block that ends up refused.
+    AUTO_PTR<QPRegistry> pregistryOrphan(new QPRegistry(pregistryTemp));
+
+    // Ensure that the orphan would be correct top for this chain.
+    if (pblock->hashPrevBlock == pregistryOrphan->GetBlockHash())
+    {
+        if (fDebugQPoS)
+        {
+            printf("ProcessBlock(): trying next orphan at %d\n   %s\n",
+                   pblock->nHeight,
+                   hash.ToString().c_str());
+        }
+    }
+    else
+    {
+        printf("ProcessBlock() rewind registry to accept orphan\n"
+               "  %s\n  prev: %s\n",
+               hash.ToString().c_str(),
+               pblock->hashPrevBlock.ToString().c_str());
+        CMapBlockIndex::iterator mi = mapBlockIndex.find(
+            pblock->hashPrevBlock);
+        if (mi == mapBlockIndex.end())
+        {
+            return error("ProcessBlock() : TSNH hash prev not in block index");
+        }
+        CBlockMemIndex* pmemIndexRewind = mi->second;
+        CBlockMemIndex* pmemIndexFork;
+        CBlockMemIndex* pmemIndexCurrent;
+        pregistryOrphan->SetNull();
+        if (!RewindRegistry(txdb,
+                            pregistryOrphan.get(),
+                            pmemIndexRewind,
+                            pmemIndexRewind,
+                            QPRegistry::NO_SNAPS,
+                            pmemIndexFork,
+                            pmemIndexCurrent))
+        {
+            return error("ProcessBlock() : TSNH could not rewind registry");
+        }
+        if ((pmemIndexDeepestRewind == NULL) ||
+            (GetMemIndexHeight("ProcessBlock", pmemIndexRewind, &txdb) <
+             GetMemIndexHeight("ProcessBlock", pmemIndexDeepestRewind, &txdb)))
+        {
+            pmemIndexDeepestRewind = pmemIndexRewind;
+        }
+    }
+
+    if (!pblock->AcceptBlock(pregistryOrphan.get(), fIsMine, fIsBootstrap))
+    {
+        return false;
+    }
+    pregistryTemp->Copy(pregistryOrphan.get());
+    return true;
+}
+
 bool ProcessBlock(CNode* pfrom,
                   CBlock* pblock,
                   bool& fProcessOK,
@@ -5928,6 +6564,17 @@ bool ProcessBlock(CNode* pfrom,
         return false;
     }
 
+    // Refuse copies that already failed before doing any work on them.
+    if (IsBadBlockCopy(*pblock))
+    {
+        fProcessOK = false;
+        return pblock->DoS(100,
+                           error("ProcessBlock() : known invalid block\n  %s",
+                                 hash.ToString().c_str()));
+    }
+
+    hashAskForCopy = 0;
+
     if (mapBlockIndex.count(hash))
     {
         CBlockMemIndex* pmemIndex = mapBlockIndex[hash];
@@ -5935,27 +6582,28 @@ bool ProcessBlock(CNode* pfrom,
         printf("ProcessBlock() : already have block at %d\n  %s\n",
                GetMemIndexHeight("ProcessBlock", pmemIndex, &txdb),
                hash.ToString().c_str());
-        if (pmemIndex->pprev == pmemIndexBest)
+        if (CanReplaceBlockCopy(pmemIndex))
         {
-            // Hail Mary in the case that the block index
-            //    was not properly constructed before storage.
+            // Either the block index was not properly constructed before
+            //    storage, or the stored copy of the block is bad.
+            // AddToBlockIndex() replaces the entry.
             printf("    REPROCESSING\n");
-            // Erase it since it is probably incomplete.
-            mapBlockIndex.erase(hash);
-            pmemIndex = nullptr;
         }
         else
         {
             return false;
         }
     }
-    if (mapOrphanBlocks.count(hash))
+    if (IsWaitingOrphanBlock(hash))
     {
         // not an error, but return false because it was not processed
         printf("ProcessBlock() : already have block (orphan)\n  %s\n",
                hash.ToString().c_str());
         return false;
     }
+    // Its parent arrived, but the block was not picked up then, because the
+    // chain could not be switched to the parent at the time.
+    EraseOrphanBlock(hash);
 
     // ppcoin: check proof-of-stake
     // Limited duplicity on stake: prevents block flood attack
@@ -6172,12 +6820,13 @@ bool ProcessBlock(CNode* pfrom,
                 !(fUseSyncCheckpoints &&
                   Checkpoints::WantedByPendingSyncCheckpoint(hash)))
             {
+                delete pblock2;
                 fProcessOK = false;
                 return error(
                     "ProcessBlock() : duplicate proof-of-stake (%s, %d) for "
                     "orphan block %s",
-                    pblock2->GetProofOfStake().first.ToString().c_str(),
-                    pblock2->GetProofOfStake().second,
+                    pblock->GetProofOfStake().first.ToString().c_str(),
+                    pblock->GetProofOfStake().second,
                     hash.ToString().c_str());
             }
             else
@@ -6185,8 +6834,15 @@ bool ProcessBlock(CNode* pfrom,
                 setStakeSeenOrphan.insert(pblock2->GetProofOfStake());
             }
         }
-        mapOrphanBlocks.insert(make_pair(hash, pblock2));
-        mapOrphanBlocksByPrev.insert(make_pair(pblock2->hashPrevBlock, pblock2));
+        // Make room first, so that the new block isn't the one evicted.
+        unsigned int nEvicted = LimitOrphanBlocks(
+            chainParams.MAX_ORPHAN_BLOCKS - 1,
+            chainParams.MAX_ORPHAN_BLOCKS_SIZE - chainParams.MAX_BLOCK_SIZE);
+        if (nEvicted > 0)
+        {
+            printf("mapOrphanBlocks overflow, removed %u blocks\n", nEvicted);
+        }
+        AddOrphanBlock(hash, pblock2);
 
         // Ask this guy to fill in what we're missing
         if (pfrom)
@@ -6252,8 +6908,16 @@ bool ProcessBlock(CNode* pfrom,
     }
 
     // Store to disk
-    if (!pblock->AcceptBlock(pregistryTemp.get(), fIsMine, fIsBootstrap))
+    // CheckBlock() was complete only if the registry was at the parent.
+    const bool fFullyChecked = !fJustCheck &&
+                               (pmemIndexDeepestRewind == NULL) &&
+                               (pblock->hashPrevBlock == hashBestChain);
+    if (!pblock->AcceptBlock(pregistryTemp.get(),
+                             fIsMine,
+                             fIsBootstrap,
+                             fFullyChecked))
     {
+        AskForBlockCopy(pfrom);
         fProcessOK = false;
         return error("ProcessBlock() : AcceptBlock FAILED %s", hash.ToString().c_str());
     }
@@ -6264,92 +6928,47 @@ bool ProcessBlock(CNode* pfrom,
     for (unsigned int i = 0; i < vWorkQueue.size(); i++)
     {
         uint256 hashPrev = vWorkQueue[i];
+        vector<uint256> vOrphans;
         for (multimap<uint256, CBlock*>::iterator mi =
                  mapOrphanBlocksByPrev.lower_bound(hashPrev);
              mi != mapOrphanBlocksByPrev.upper_bound(hashPrev);
              ++mi)
         {
-            CBlock* pblockOrphan = (*mi).second;
-            // Ensure that the next orphan would be correct top for this chain.
-            if (pblockOrphan->hashPrevBlock == pregistryTemp->GetBlockHash())
-            {
-                if (fDebugQPoS)
-                {
-                    printf("ProcessBlock(): trying next orphan at %d\n   %s\n",
-                           pblockOrphan->nHeight,
-                           pblockOrphan->GetHash().ToString().c_str());
-                }
-            }
-            else
-            {
-                printf("ProcessBlock() rewind registry to accept orphan\n"
-                       "  %s\n  prev: %s\n",
-                       pblockOrphan->GetHash().ToString().c_str(),
-                       pblockOrphan->hashPrevBlock.ToString().c_str());
-                if (!mapBlockIndex.count(pblockOrphan->hashPrevBlock))
-                {
-                    printf("ProcessBlock() : TSNH hash prev not in block "
-                           "index\n");
-                    continue;
-                }
-                CBlockMemIndex* pmemIndexRewind = mapBlockIndex
-                    [pblockOrphan->hashPrevBlock];
-                CBlockMemIndex* pmemIndexFork;
-                CBlockMemIndex* pmemIndexCurrent;
-                pregistryTemp->SetNull();
-                if (RewindRegistry(txdb,
-                                   pregistryTemp.get(),
-                                   pmemIndexRewind,
-                                   pmemIndexRewind,
-                                   QPRegistry::NO_SNAPS,
-                                   pmemIndexFork,
-                                   pmemIndexCurrent))
-                {
-                    if (pmemIndexDeepestRewind)
-                    {
-                        if (GetMemIndexHeight("ProcessBlock",
-                                              pmemIndexRewind,
-                                              &txdb) <
-                            GetMemIndexHeight("ProcessBlock",
-                                              pmemIndexDeepestRewind))
-                        {
-                            pmemIndexDeepestRewind = pmemIndexRewind;
-                        }
-                    }
-                    else
-                    {
-                        pmemIndexDeepestRewind = pmemIndexRewind;
-                    }
-                }
-                else
-                {
-                    printf(
-                        "ProcessBlock() : TSNH could not rewind registry\n");
-                    continue;
-                }
-            }
-            if (pblockOrphan->AcceptBlock(pregistryTemp.get(),
-                                          fIsMine,
-                                          fIsBootstrap))
-            {
-                printf("ProcessBlock(): accept orphan %s success\n",
-                       pblockOrphan->GetHash().ToString().c_str());
-                vWorkQueue.push_back(pblockOrphan->GetHash());
-            }
-            else
-            {
-                printf("ProcessBlock(): accept orphan %s fail\n",
-                       pblockOrphan->GetHash().ToString().c_str());
-            }
-            mapOrphanBlocks.erase(pblockOrphan->GetHash());
-            setStakeSeenOrphan.erase(pblockOrphan->GetProofOfStake());
-            delete pblockOrphan;
+            vOrphans.push_back(mi->second->GetHash());
         }
-        mapOrphanBlocksByPrev.erase(hashPrev);
+        BOOST_FOREACH(const uint256& hashOrphan, vOrphans)
+        {
+            bool fAccepted = AcceptOrphanBlock(txdb,
+                                               mapOrphanBlocks[hashOrphan],
+                                               pregistryTemp.get(),
+                                               pmemIndexDeepestRewind,
+                                               fIsMine,
+                                               fIsBootstrap);
+            printf("ProcessBlock(): accept orphan %s %s\n",
+                   hashOrphan.ToString().c_str(),
+                   fAccepted ? "success" : "fail");
+            if (fAccepted)
+            {
+                vWorkQueue.push_back(hashOrphan);
+            }
+            EraseOrphanBlock(hashOrphan);
+        }
     }
 
-    // Only update main registry if on best chain
-    if (hashBestChain == pregistryTemp->GetBlockHash())
+    AskForBlockCopy(pfrom);
+
+    // Update the main registry if the temp registry is on the best block.
+    // It isn't if the last orphan accepted above ended up beside the best
+    //    chain. The best block may still have changed before that, and then
+    //    the main registry must be replayed to it.
+    const bool fTempIsBest = (hashBestChain == pregistryTemp->GetBlockHash());
+    const bool fMainIsBehind = (GetFork(nBestHeight) >= XST_FORKPURCHASE) &&
+                               (hashBestChain != pregistryMain->GetBlockHash());
+    if (!fTempIsBest && fMainIsBehind && (pmemIndexDeepestRewind == NULL))
+    {
+        pmemIndexDeepestRewind = pmemIndexBest;
+    }
+    if (fTempIsBest || fMainIsBehind)
     {
         if (pmemIndexDeepestRewind)
         {
@@ -6421,6 +7040,13 @@ bool ProcessBlock(CNode* pfrom,
     if (fDebugQPoS && nPurchasesRemoved)
     {
         printf("ProcessBlock(): removed %d purchases\n", nPurchasesRemoved);
+    }
+
+    // Clear mempool of claims that are no longer allowed.
+    int nClaimsRemoved = mempool.removeInvalidClaims();
+    if (fDebugQPoS && nClaimsRemoved)
+    {
+        printf("ProcessBlock(): removed %d claims\n", nClaimsRemoved);
     }
 
     // Clear mempool of feeless transactions that reference blocks
@@ -7058,8 +7684,9 @@ bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
         }
 
     case MSG_BLOCK:
-        return mapBlockIndex.count(inv.hash) ||
-               mapOrphanBlocks.count(inv.hash);
+        return (mapBlockIndex.count(inv.hash) &&
+                !setBlocksWanted.count(inv.hash)) ||
+               IsWaitingOrphanBlock(inv.hash);
     }
     // Don't know what it is, just say we already got one
     return true;
@@ -7082,6 +7709,11 @@ bool Rollback()
     }
 
     CBlockMemIndex *pmemIndexRollback = mi->second;
+    if (!pmemIndexRollback->IsInMainChain())
+    {
+        return error("Rollback(): block to rollback to not in main chain %s\n",
+                     hashRollback.ToString().c_str());
+    }
 
     // List of what to disconnect
     vector<CBlockMemIndex*> vDisconnect;
@@ -7110,6 +7742,30 @@ bool Rollback()
            hashRollback.ToString().c_str());
 
     CTxDB txdb;
+
+    // Get snapshot for temp registry and replay it to pmemIndexRollback.
+    // This is done before anything is changed, so that the chain and the
+    // registry stay as they are if it fails.
+    AUTO_PTR<QPRegistry> pregistryTemp(new QPRegistry());
+    if (!pregistryTemp.get())
+    {
+        return error("Rollback() : creating temp registry failed");
+    }
+
+    CBlockMemIndex *pmemIndexFork = NULL;
+    CBlockMemIndex *pmemIndexCurrent = NULL;
+    if (!RewindRegistry(txdb,
+                        pregistryTemp.get(),
+                        pmemIndexRollback,
+                        pmemIndexRollback,
+                        QPRegistry::ALL_SNAPS,
+                        pmemIndexFork,
+                        pmemIndexCurrent) ||
+        (pmemIndexCurrent != pmemIndexRollback))
+    {
+        return error("Rollback(): could not rewind registry");
+    }
+
     if (!txdb.TxnBegin())
         return error("Rollback() : TxnBegin failed");
 
@@ -7120,6 +7776,7 @@ bool Rollback()
         CBlock block;
         if (!block.ReadFromDisk(pmemIndex))
         {
+            txdb.TxnAbort();
             return error("Rollback() : ReadFromDisk for disconnect %s failed",
                          pmemIndex->GetBlockHash().ToString().c_str());
         }
@@ -7127,6 +7784,7 @@ bool Rollback()
         ReadDiskBlockIndex("Rollback", pmemIndex, diskIndex, &txdb);
         if (!block.DisconnectBlock(txdb, &diskIndex))
         {
+            txdb.TxnAbort();
             return error("Rollback() : DisconnectBlock %s failed",
                          pmemIndex->GetBlockHash().ToString().c_str());
         }
@@ -7143,6 +7801,7 @@ bool Rollback()
 
     if (!txdb.WriteHashBestChain(hashRollback))
     {
+        txdb.TxnAbort();
         return error("Rollback() : WriteHashBestChain failed");
     }
     // Make sure it's successfully written to disk before changing memory
@@ -7166,27 +7825,6 @@ bool Rollback()
     BOOST_FOREACH (CTransaction& tx, vResurrect)
     {
         tx.AcceptToMemoryPool(txdb, false);
-    }
-
-    // Get snapshot for temp registry and replay it to pindexRollback
-    AUTO_PTR<QPRegistry> pregistryTemp(new QPRegistry());
-    if (!pregistryTemp.get())
-    {
-        return error("Rollback() : creating temp registry failed");
-    }
-
-    CBlockMemIndex *pmemIndexFork;
-    CBlockMemIndex *pmemIndexCurrent;
-    if (!RewindRegistry(txdb,
-                        pregistryTemp.get(),
-                        pmemIndexRollback,
-                        pmemIndexRollback,
-                        QPRegistry::ALL_SNAPS,
-                        pmemIndexFork,
-                        pmemIndexCurrent))
-    {
-        // don't fail, just take best chain possible
-        printf("Rollback(): could not rewind registry\n");
     }
 
     // copy rather than assign to retain mutexes, etc.
@@ -7561,6 +8199,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         else
         {
             addrFrom.SetPort(GetDefaultPort());
+            // a second version message can claim another address
+            pfrom->fVerified = false;
             pfrom->addr = addrFrom;
             if (CNode::IsBanned(addrFrom))
             {
@@ -7817,6 +8457,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             }
         }
         CTxDB txdb("r");
+        // last orphan block in the inv
+        const CBlock* pblockOrphan = NULL;
         for (unsigned int nInv = 0; nInv < vInv.size(); nInv++)
         {
             const CInv &inv = vInv[nInv];
@@ -7851,8 +8493,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                                             inv.ToString().c_str());
                 }
 
-                pfrom->PushGetBlocks(pmemIndexBest,
-                                     GetOrphanRoot(mapOrphanBlocks[inv.hash]));
+                pblockOrphan = mapOrphanBlocks[inv.hash];
             }
             else if (nInv == nLastBlock)
             {
@@ -7874,6 +8515,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 
             // Track requests for our stuff
             Inventory(inv.hash);
+        }
+
+        // One request is enough for any number of orphans, as it asks for
+        // everything from the best block on. Sending one for each would let
+        // a single inv trigger tens of thousands of requests.
+        if (pblockOrphan)
+        {
+            pfrom->PushGetBlocks(pmemIndexBest, GetOrphanRoot(pblockOrphan));
         }
     }
 
@@ -7963,6 +8612,13 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                             CDataStream vRecv((*mi).second);
                             CTransaction tx;
                             vRecv >> tx;
+                            // The feework may have become too deep since the
+                            // tx was accepted.
+                            if (!CanRelayFeework(tx))
+                            {
+                                Inventory(inv.hash);
+                                continue;
+                            }
                             // QPoS transactions are state-dependent, so must
                             // be checked against the best state of the
                             // blockchain before they are relayed.
@@ -8001,6 +8657,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                     if (mempool.exists(inv.hash))
                     {
                         CTransaction tx = mempool.lookup(inv.hash);
+                        if (!CanRelayFeework(tx))
+                        {
+                            Inventory(inv.hash);
+                            continue;
+                        }
                         // QPoS transactions are checked by
                         // seeing if they can get accepted into the mempool
                         if (tx.IsQPoSTx())
@@ -8264,6 +8925,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 printf("mapOrphan overflow, removed %u tx\n", nEvicted);
             }
         }
+        else if (fInsufficientFeework && !AllowInsufficientFeework(pfrom))
+        {
+            tx.DoS(100, error("ProcessMessage() : "
+                                 "too many txs with insufficient feework"));
+        }
         if (tx.nDoS)
         {
             pfrom->Misbehaving(tx.nDoS);
@@ -8357,8 +9023,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 pregistryTemp->CheckSynced();
                 bool fReorganized;
                 CBlock blockPrev;
+                hashAskForCopy = 0;
                 if (!blockPrev.ReadFromDisk(pmemIndexPrev))
                 {
+                    BlockCopyFailed(pmemIndexPrev);
+                    AskForBlockCopy(pfrom);
                     return error("ProcessMessag(): ReadFromDisk failed");
                 }
                 if (blockPrev.SetBestChain(txdb,
@@ -8368,6 +9037,28 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 {
                     printf("Chain %s reorganized.\n",
                            fReorganized ? "was" : "was not");
+                    // SetBestChain() only replays the registry for a
+                    // reorganization. Otherwise it is still at the previous
+                    // best block, so bring it to the new one. If it stayed
+                    // behind, then the next valid blocks would be refused.
+                    if ((GetFork(nBestHeight) >= XST_FORKPURCHASE) &&
+                        (pregistryTemp->GetBlockHash() != hashBestChain))
+                    {
+                        CBlockMemIndex* pmemIndexForkUnused;
+                        CBlockMemIndex* pmemIndexCurrent;
+                        pregistryTemp->SetNull();
+                        if (!RewindRegistry(txdb,
+                                            pregistryTemp.get(),
+                                            pmemIndexBest,
+                                            pmemIndexBest,
+                                            QPRegistry::ALL_SNAPS,
+                                            pmemIndexForkUnused,
+                                            pmemIndexCurrent))
+                        {
+                            return error("ProcessMessage(): could not replay "
+                                         "registry to best block");
+                        }
+                    }
                     bool fExitReplay = !pregistryMain->IsInReplayMode();
                     pregistryMain->Copy(pregistryTemp.get());
                     if (fExitReplay)
@@ -8378,6 +9069,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 }
                 else
                 {
+                    AskForBlockCopy(pfrom);
                     printf("ProcessMessage(): could not set best chain with block\n");
                     printf("  staker: %u\n  Queue: %s\n",
                            block.nStakerID,

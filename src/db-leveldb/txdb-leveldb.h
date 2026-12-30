@@ -300,6 +300,7 @@ public:
     bool ReadDiskTx(COutPoint outpoint, CTransaction& tx);
     bool WriteBlockIndex(const CDiskBlockIndex& blockindex);
     bool ReadBlockIndex(const uint256& hash, CDiskBlockIndex& blockindex);
+    bool EraseBlockIndex(const uint256& hash);
     bool ReadHashBestChain(uint256& hashBestChain);
     bool WriteHashBestChain(uint256 hashBestChain);
     bool ReadBestInvalidTrust(CBigNum& bnBestInvalidTrust);
@@ -325,6 +326,9 @@ bool WriteDiskBlockIndex(const char* caller,
                          CDiskBlockIndex& diskIndex,
                          CTxDB* ptxdb = nullptr,
                          bool fStrict = true);
+
+// Removes the block index from the db and from the cache.
+bool EraseDiskBlockIndex(const uint256& hash);
 
 // templated accessor for CBlockMemIndex
 template<typename T>

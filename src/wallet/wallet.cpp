@@ -696,12 +696,85 @@ bool CWallet::EraseFromWallet(uint256 hash)
     }
     {
         LOCK(cs_wallet);
-        if (mapWallet.erase(hash))
+        map<uint256, CWalletTx>::iterator mi = mapWallet.find(hash);
+        if (mi != mapWallet.end())
         {
+            const CTransaction tx = mi->second;
+            mapWallet.erase(mi);
             CWalletDB(strWalletFile).EraseTx(hash);
+            ReleaseInputs(tx);
         }
     }
     return true;
+}
+
+// Makes the coins spendable again that were marked as spent by a transaction
+// that has been dropped. Coins that are spent in the chain, in the mempool,
+// or by another transaction in the wallet are left alone.
+void CWallet::ReleaseInputs(const CTransaction& tx)
+{
+    LOCK(cs_wallet);
+    CTxDB txdb("r");
+    BOOST_FOREACH(const CTxIn& txin, tx.vin)
+    {
+        const COutPoint& prevout = txin.prevout;
+        map<uint256, CWalletTx>::iterator mi = mapWallet.find(prevout.hash);
+        if (mi == mapWallet.end())
+        {
+            continue;
+        }
+        CWalletTx& coin = mi->second;
+        if ((prevout.n >= coin.vout.size()) ||
+            !coin.IsSpent(prevout.n) ||
+            !IsMine(coin.vout[prevout.n]))
+        {
+            continue;
+        }
+
+        CTxIndex txindex;
+        if (txdb.ReadTxIndex(prevout.hash, txindex) &&
+            ((prevout.n >= txindex.vSpent.size()) ||
+             !txindex.vSpent[prevout.n].IsNull()))
+        {
+            continue;
+        }
+
+        {
+            LOCK(mempool.cs);
+            if (mempool.mapNextTx.count(prevout))
+            {
+                continue;
+            }
+        }
+
+        bool fSpentInWallet = false;
+        map<uint256, CWalletTx>::const_iterator it;
+        for (it = mapWallet.begin();
+             (it != mapWallet.end()) && !fSpentInWallet;
+             ++it)
+        {
+            BOOST_FOREACH(const CTxIn& txinOther, it->second.vin)
+            {
+                if (txinOther.prevout == prevout)
+                {
+                    fSpentInWallet = true;
+                    break;
+                }
+            }
+        }
+        if (fSpentInWallet)
+        {
+            continue;
+        }
+
+        printf("CWallet::ReleaseInputs(): %s XST is spendable again\n  %s[%u]\n",
+               FormatMoney(coin.vout[prevout.n].nValue).c_str(),
+               prevout.hash.ToString().c_str(),
+               prevout.n);
+        coin.MarkUnspent(prevout.n);
+        coin.WriteToDisk();
+        NotifyTransactionChanged(this, prevout.hash, CT_UPDATED);
+    }
 }
 
 
@@ -1174,8 +1247,16 @@ void CWallet::ResendWalletTransactions(bool fForce)
                 Feework feework;
                 if (!tx.CheckFeework(feework, false, bfrFeeworkMiner, pindexBest))
                 {
-                     setToRemove.insert(hash);
-                     continue;
+                    // These can become valid with the next block, so don't
+                    // give up the tx and its coins yet. If they don't, then
+                    // the feework becomes too deep soon.
+                    if ((feework.status != Feework::BLOCKUNKNOWN) &&
+                        (feework.status != Feework::INPUTERROR) &&
+                        (feework.status != Feework::INPUTNOTMAIN))
+                    {
+                        setToRemove.insert(hash);
+                    }
+                    continue;
                 }
                 map<string, qpos_purchase> mapPurchases;
                 if (!tx.CheckPurchases(pregistryMain, nStakerPrice, mapPurchases))
@@ -1193,6 +1274,8 @@ void CWallet::ResendWalletTransactions(bool fForce)
         }
         BOOST_FOREACH(const uint256& txid, setToRemove)
         {
+            // It must leave the mempool too, or its coins stay in use.
+            mempool.remove(mapWallet[txid], true);
             EraseFromWallet(txid);
             printf("CWallet::ResendWalletTransactions(): Removing old or invalid tx\n  %s\n",
                    txid.GetHex().c_str());
@@ -3000,6 +3083,8 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
     {
         LOCK2(cs_main, cs_wallet);
         printf("CommitTransaction:\n%s", wtxNew.ToString().c_str());
+        const uint256 hashNew = wtxNew.GetHash();
+        const bool fIsNew = (mapWallet.count(hashNew) == 0);
         {
             // This is only to keep the database open to defeat the auto-flush for the
             // duration of this scope.  This is the only place where this optimization
@@ -3036,6 +3121,12 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
         {
             // This must not fail. The transaction has already been signed and recorded.
             printf("CommitTransaction() : Error: Transaction not valid\n");
+            // It was never sent, so forget it and release its coins.
+            if (fIsNew)
+            {
+                mapRequestCount.erase(hashNew);
+                EraseFromWallet(hashNew);
+            }
             return false;
         }
         wtxNew.RelayWalletTransaction();
