@@ -5540,11 +5540,15 @@ bool CBlock::AddToBlockIndex(unsigned int nFile,
          indexNew.hashProofOfStake = hashProof;
     }
     // ppcoin: compute stake modifier
+    // Only the validation of PoS blocks uses the modifier, so it stays 0 for
+    // qPoS blocks. Computing it takes tens of thousands of database reads,
+    // which would delay the first block after every modifier interval.
     uint64_t nStakeModifier = 0;
     bool fGeneratedStakeModifier = false;
-    if (!ComputeNextStakeModifier(indexNew.pprev,
-                                  nStakeModifier,
-                                  fGeneratedStakeModifier))
+    if ((GetFork(indexNew.nHeight) < XST_FORKQPOS) &&
+        (!ComputeNextStakeModifier(indexNew.pprev,
+                                   nStakeModifier,
+                                   fGeneratedStakeModifier)))
     {
         return error("AddToBlockIndex() : ComputeNextStakeModifier() failed");
     }
