@@ -6808,6 +6808,24 @@ bool ProcessBlock(CNode* pfrom,
         /**********************************************************************
          * It's an ORPHAN
          **********************************************************************/
+        // An orphan this far below the best block can only belong to a fork
+        // that CheckForkTooLong() refuses. Asking for its parents would fetch
+        // that whole fork backwards, one block at a time.
+        // Blocks from before qPoS don't hold their height, but it is below
+        // the start of qPoS.
+        int nHeightOrphan = pblock->IsQuantumProofOfStake() ?
+                                pblock->nHeight :
+                                min(nBestHeight, GetQPoSStart());
+        if (nHeightOrphan < (nBestHeight - chainParams.MAX_FORK_LENGTH))
+        {
+            printf("ProcessBlock(): ignoring orphan %d%s, too far below best "
+                   "%d\n  %s\n",
+                   nHeightOrphan,
+                   pblock->IsQuantumProofOfStake() ? "" : " or lower",
+                   nBestHeight,
+                   hash.ToString().c_str());
+            return true;
+        }
         // We don't already have its previous block,
         //    shunt it off to holding area until we get it
         printf("ProcessBlock: ORPHAN BLOCK, %s\n    prev=%s\n",
